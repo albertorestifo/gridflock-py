@@ -7,11 +7,13 @@ Config (JSON):
     {
       "name": "dod",                       # output base name
       "out_dir": "out",                    # relative to the current directory
+      "printer": "p2s",                    # gridflock.printers id (default p2s): bed, height limit,
+                                           # keep-out zones, tower rule and the 3MF presets
       "params": {...},                     # gridflock Params (upstream names + port additions)
       "sets": 6,                           # copies of the whole plate (e.g. drawers)
       "stack": {...},                      # StackParams overrides (layer_height, separator_layers, ...)
       "export": {                          # optional write_bambu_3mf options
-        "printer": "...", "process": "...", "filaments": [...], "colors": [...],
+        "printer": "...", "process": "...", "filaments": [...], "colors": [...], "bed_type": "...",
         "extra_settings": {...}, "object_settings": {...}
       },
       "slice": false                       # also slice with the Bambu Studio CLI and verify the G-code
@@ -99,10 +101,28 @@ def stack_objects(plan: StackPlan, object_settings=None) -> list:
     return objs
 
 
+def printer_export(printer_id: str) -> dict:
+    """write_bambu_3mf presets for a printer (gridflock.printers): machine, process, PLA + PETG
+    Basic, bed type. The PLA/PETG wiki settings want a Smooth/Textured PEI plate
+    (MIXED_PLA_PETG_DEFAULTS); the printer's default bed type is used only if it cannot take it."""
+    from .printers import get_printer
+    pr = get_printer(printer_id)
+    if not pr.usable:
+        raise ValueError(f"{pr.name} cannot be used: {'; '.join(pr.problems)}")
+    bed = ex.MIXED_PLA_PETG_DEFAULTS["bed_type"]
+    if bed in pr.unsupported_bed_types:
+        bed = pr.bed_type
+    out = {"printer": pr.machine, "process": pr.process, "filaments": [pr.pla, pr.petg], "bed_type": bed}
+    if pr.extruders > 1:
+        out["filament_map"] = [1, 2]   # PLA on extruder 1, PETG on extruder 2 (Bambu's numbering)
+    return out
+
+
 def export_plan(plan: StackPlan, path, export: dict | None = None) -> dict:
-    """Write the Bambu project. Returns what was written (tower positions per plate etc.)."""
-    export = dict(export or {})
+    """Write the Bambu project. Returns what was written (tower positions per plate etc.).
+    Presets come from the plan's printer (StackParams.printer); an ``export`` block overrides them."""
     sp = plan.stack_params
+    export = {**printer_export(sp.printer), **dict(export or {})}
     objs = stack_objects(plan, export.get("object_settings"))
     by_name = {st.name: o for st, o in zip(plan.stacks, objs)}
     plates = [[by_name[st.name] for st in bpl.stacks] for bpl in plan.build_plates]
@@ -111,7 +131,8 @@ def export_plan(plan: StackPlan, path, export: dict | None = None) -> dict:
     towers = [None if bpl.tower is None else tuple(bpl.tower.corner) for bpl in plan.build_plates]
     kw = {}
     for k_src, k_dst in (("printer", "printer"), ("process", "process"), ("extra_settings", "extra_settings"),
-                         ("filament_settings", "filament_settings")):
+                         ("filament_settings", "filament_settings"), ("bed_type", "bed_type"),
+                         ("filament_map", "filament_map")):
         if k_src in export:
             kw[k_dst] = export[k_src]
     if "filaments" in export:
@@ -130,8 +151,12 @@ def export_plan(plan: StackPlan, path, export: dict | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------- G-code verification
-def analyse_gcode(path) -> dict:
-    """Per Z: tools that extrude object features; prime tower extent; tool changes."""
+def analyse_gcode(path, zones=()) -> dict:
+    """Per Z: tools that extrude object features; prime tower extent; tool changes; bounding box of
+    every printed (non-"Custom") extrusion and how many of them touch a keep-out zone (x0, y0, x1, y1).
+    T255 / T1000 / T65535 etc. are firmware unload / special commands, not filament changes.
+    Positions are bed coordinates: Bambu writes G-code XY minus the machine's ``extruder_offset``
+    (X1 / P1: 0x2), so it is added back (zones are given in bed coordinates)."""
     tool, z, feat = None, 0.0, None
     x = y = None
     obj_tools = defaultdict(set)
@@ -140,8 +165,18 @@ def analyse_gcode(path) -> dict:
     tower = [1e9, 1e9, -1e9, -1e9]
     toolchanges = []
     header = {}
+    ext_bbox = [1e9, 1e9, -1e9, -1e9]
+    in_zones = 0
+    zones = [tuple(float(v) for v in z) for z in zones]
+    off = (0.0, 0.0)
+    zones_g = list(zones)   # zones in G-code coordinates
     for line in open(path, encoding="utf-8", errors="replace"):
         s = line.strip()
+        if s.startswith("; extruder_offset = "):
+            ox, oy = (float(v) for v in s.split("=", 1)[1].split(",")[0].strip().lower().split("x"))
+            off = (ox, oy)
+            zones_g = [(z[0] - ox, z[1] - oy, z[2] - ox, z[3] - oy) for z in zones]
+            continue
         if s.startswith("; total filament weight") or s.startswith("; total filament length") \
                 or s.startswith("; model printing time") or s.startswith("; total filament change"):
             k, _, v = s[2:].partition(":")
@@ -156,7 +191,7 @@ def analyse_gcode(path) -> dict:
         m = re.match(r"^T(\d+)\b", s)
         if m:
             t = int(m.group(1))
-            if t < 1000:
+            if t < 255:
                 if tool is not None and t != tool:
                     toolchanges.append((z, tool, t))
                 tool = t
@@ -169,6 +204,15 @@ def analyse_gcode(path) -> dict:
             nx = float(mx.group(1)) if mx else x
             ny = float(my.group(1)) if my else y
             if me and (mx or my) and float(me.group(1)) > 0 and x is not None and feat:
+                if feat not in ("Custom", "Undefined", "Flush"):
+                    ext_bbox[0] = min(ext_bbox[0], x, nx)
+                    ext_bbox[1] = min(ext_bbox[1], y, ny)
+                    ext_bbox[2] = max(ext_bbox[2], x, nx)
+                    ext_bbox[3] = max(ext_bbox[3], y, ny)
+                    for z0, z1_, z2, z3 in zones_g:
+                        if (max(x, nx) > z0 and min(x, nx) < z2 and max(y, ny) > z1_ and min(y, ny) < z3):
+                            in_zones += 1
+                            break
                 if feat in ("Prime tower", "Wipe tower"):
                     tower[0] = min(tower[0], x, nx)
                     tower[1] = min(tower[1], y, ny)
@@ -179,10 +223,14 @@ def analyse_gcode(path) -> dict:
                     feat_by_tool[tool][feat] += 1
                     e_by_tool[tool] += float(me.group(1))
             x, y = nx, ny
-    return {"obj_tools": {k: sorted(v) for k, v in obj_tools.items()}, "tower_bbox": tower,
+    if tower[0] < 1e8:
+        tower = [tower[0] + off[0], tower[1] + off[1], tower[2] + off[0], tower[3] + off[1]]
+    if ext_bbox[0] < 1e8:
+        ext_bbox = [ext_bbox[0] + off[0], ext_bbox[1] + off[1], ext_bbox[2] + off[0], ext_bbox[3] + off[1]]
+    return {"obj_tools": {k: sorted(v) for k, v in obj_tools.items()}, "tower_bbox": tower, "extruder_offset": off,
             "features_by_tool": {t: dict(f) for t, f in feat_by_tool.items()},
             "object_filament_mm3": {t: e * math.pi * 0.875 ** 2 for t, e in e_by_tool.items()},
-            "toolchanges": toolchanges, "header": header}
+            "toolchanges": toolchanges, "header": header, "extrusion_bbox": ext_bbox, "extrusions_in_zones": in_zones}
 
 
 # ---------------------------------------------------------------------------- bridge gate
@@ -355,7 +403,8 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None)
         if not g.exists():
             res["plates"].append({"build_plate": pi, "stacks": names, "gcode": None})
             continue
-        a = analyse_gcode(g)
+        sp_ = plan.stack_params
+        a = analyse_gcode(g, sp_.keepouts)
         bands = []   # (z0, z1, tool) for every stack on the plate
         for st in bpl.stacks:
             for lv in st.levels:
@@ -387,6 +436,11 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None)
             c = plan.stack_params.tower_clearance if t.inside else 0.0
             tower_ok = (tb[0] >= k[0] + c - 1e-3 and tb[1] >= k[1] + c - 1e-3
                         and tb[2] <= k[2] - c + 1e-3 and tb[3] <= k[3] - c + 1e-3)
+        elif bpl.swaps > 0:
+            tower_ok = False   # filament swaps but no prime tower extrusion found
+        eb = a["extrusion_bbox"]
+        W, D = sp_.bed_size
+        on_bed = eb[0] >= -1e-3 and eb[1] >= -1e-3 and eb[2] <= W + 1e-3 and eb[3] <= D + 1e-3
         res["plates"].append({
             "build_plate": pi, "stacks": names, "gcode": str(g),
             "max_object_z": max(a["obj_tools"]) if a["obj_tools"] else None, "expected_height": bpl.height,
@@ -400,6 +454,8 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None)
             "tower_keepout": [round(v, 2) for v in t.keepout.bounds()] if t is not None else None,
             "tower_inside_cell": None if t is None else t.inside, "tower_host": None if t is None else t.host,
             "tower_within_keepout_minus_clearance": tower_ok,
+            "extrusion_bbox": [round(v, 2) for v in eb], "extrusion_on_bed": on_bed,
+            "keepout_zones": [list(z) for z in sp_.keepouts], "extrusions_in_keepout_zones": a["extrusions_in_zones"],
             "gcode_header": a["header"],
             # separators must be a solid film. Bambu labels 100 % infill "Sparse infill" too, so the
             # test is volumetric: PETG extruded into the object / separator model volume (>= 0.88;
@@ -413,6 +469,7 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None)
     ok = res["returncode"] == 0 and all(
         p.get("gcode") and p["n_wrong"] == 0 and not p["layers_with_mixed_tools"] and not p["layers_outside_bands"]
         and p["toolchanges"] == p["expected_toolchanges"] and p["tower_within_keepout_minus_clearance"] is not False
+        and p["extrusion_on_bed"] and p["extrusions_in_keepout_zones"] == 0
         and (p.get("separator_fill_ratio") is None or p["separator_fill_ratio"] >= 0.88)
         and abs((p["max_object_z"] or 0) - p["expected_height"]) < lh / 2
         and p["bridges"]["ok"]   # no Bridge / floating-shell line > max_bridge without support below
@@ -457,8 +514,14 @@ def run_job(cfg: dict, base_dir=".", do_slice=None) -> dict:
     name = cfg.get("name", "stack")
     out = Path(base_dir) / cfg.get("out_dir", "out")
     out.mkdir(parents=True, exist_ok=True)
-    params = Params.from_dict(job_param_defaults(cfg.get("params", {})))
+    pdict = dict(cfg.get("params", {}))
     sd = dict(cfg.get("stack", {}))
+    if "printer" in cfg:            # gridflock.printers id: bed, height, keep-outs, presets
+        sd.setdefault("printer", cfg["printer"])
+    if "printer" in sd and "bed_size" not in pdict:
+        from .printers import get_printer
+        pdict["bed_size"] = list(get_printer(sd["printer"]).bed_size)
+    params = Params.from_dict(job_param_defaults(pdict))
     if "sets" in cfg:
         sd["sets"] = cfg["sets"]
     sp = StackParams.from_dict(sd)

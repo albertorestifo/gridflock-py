@@ -11,10 +11,11 @@ API (the front-end client is web/js/api.js):
     POST /api/mesh    {config, view:"stack", stack:i}   GLB, one stack (isolated) at its bed position
     POST /api/export  {config, format:"3mf"|"stl-zip"}  same code path as gridflock-stack (job.py)
 
-`config` has four keys: width, depth (drawer inner size, mm), sets (drawers) and style
-("standard" | "lightweight"). Missing keys take their defaults, any other key is ignored. Every
+`config` has five keys: width, depth (drawer inner size, mm), sets (drawers), style
+("standard" | "lightweight") and printer (an id from gridflock.printers.available_printers(),
+default "p2s"). Missing keys take their defaults, any other key is ignored. Every
 engine parameter is filled in here exactly as a jobs/dod.json-style job would (to_engine), so an
-export equals `gridflock-stack` for the same four values. Errors: 422 {error, field?}.
+export equals `gridflock-stack` for the same five values. Errors: 422 {error, field?}.
 """
 from __future__ import annotations
 
@@ -40,14 +41,13 @@ from fastapi.staticfiles import StaticFiles
 from . import geometry, job, stacking
 from .export3mf import write_part_stls
 from .params import Params
+from .printers import DEFAULT_PRINTER_ID, available_printers, get_printer
 from .stack_checks import check_plan
 from .stacking import StackParams, StackPlan, apply_m, mesh_arrays, plan_stacks
 
 ROOT = Path(__file__).resolve().parents[2]
 WEB_DIR = ROOT / "web"
 
-BED = [256, 256]                         # Bambu Lab P2S
-PRINTER = {"name": "Bambu Lab P2S", "bed": [256, 256, 256]}
 MATERIALS = {"plates": "PLA", "separators": "PETG"}
 STYLES = {"standard": {}, "lightweight": {"lightweight_style": 1}}
 # Public-server budget: baseplate area per request (drawer area x drawers). 4 m2 exports in ~10 s.
@@ -77,8 +77,21 @@ FIELDS = [
                   "help": "An open lattice with a lower profile. Uses less filament and prints faster."}],
      "help": "Both styles hold Gridfinity bins the same way."},
 ]
+def _printer_field() -> dict:
+    """The printer dropdown: only printers verified by slicing (printers.VERIFIED) that the
+    installed Bambu profiles provide, P2S first."""
+    opts = [{"value": p.id, "label": p.name, "short": p.short_name, "hint": p.hint(), "bed": [*p.bed_size, p.max_height]}
+            for p in available_printers()]
+    if not opts:
+        raise RuntimeError("no verified printer in the Bambu profile library (set GRIDFLOCK_BAMBU_PROFILES)")
+    default = DEFAULT_PRINTER_ID if any(o["value"] == DEFAULT_PRINTER_ID for o in opts) else opts[0]["value"]
+    return {"name": "printer", "label": "Printer", "type": "enum", "default": default, "options": opts,
+            "help": "Pieces are sized to this printer's bed, and the 3MF uses its Bambu Studio presets."}
+
+
+FIELDS.append(_printer_field())
 FIELD = {f["name"]: f for f in FIELDS}
-SCHEMA = {"fields": FIELDS, "printer": PRINTER, "materials": MATERIALS}
+SCHEMA = {"fields": FIELDS, "materials": MATERIALS}
 
 
 # ============================================================================ config -> engine
@@ -119,17 +132,19 @@ def normalize(raw) -> dict:
 
 def job_config(cfg: dict, name: str | None = None) -> dict:
     """The gridflock-stack job (jobs/dod.json shape) this configuration stands for."""
-    params = {"plate_size": [cfg["width"], cfg["depth"]], "bed_size": list(BED),
+    pr = get_printer(cfg["printer"])
+    params = {"plate_size": [cfg["width"], cfg["depth"]], "bed_size": list(pr.bed_size),
               "connector_intersection_puzzle": False, "numbering": False, "segment_strategy": "max",
               **STYLES[cfg["style"]]}
-    return {"name": name or export_stem(cfg), "out_dir": "out", "params": params, "sets": cfg["sets"], "stack": {}}
+    return {"name": name or export_stem(cfg), "out_dir": "out", "printer": pr.id, "params": params,
+            "sets": cfg["sets"], "stack": {}}
 
 
 def to_engine(cfg: dict) -> tuple[Params, StackParams]:
     """Same construction as job.run_job, so plans and exports match the CLI."""
     jc = job_config(cfg)
     return (Params.from_dict(job.job_param_defaults(jc["params"])),
-            StackParams.from_dict({**jc["stack"], "sets": jc["sets"]}))
+            StackParams.from_dict({**jc["stack"], "printer": jc["printer"], "sets": jc["sets"]}))
 
 
 def friendly_error(msg: str) -> ApiError:
@@ -137,7 +152,7 @@ def friendly_error(msg: str) -> ApiError:
     low = msg.lower()
     if "bed" in low or "segmentation" in low or "does not fit" in low:
         return ApiError("This drawer size can't be split into pieces that fit the printer. "
-                        "Try changing the width or depth by a millimetre or two.")
+                        "Try changing the width or depth by a millimetre or two, or pick a bigger printer.")
     if "max_height" in low:
         return ApiError("That many drawers don't fit the printer's height. Try fewer drawers.", "sets")
     return ApiError(f"This size can't be generated ({msg}). Try a slightly different width or depth.")
@@ -304,7 +319,8 @@ def build_contract(e: Entry) -> dict:
         "config": dict(e.cfg), "filename": f"{export_stem(e.cfg)}.3mf",
         "segments": segments, "stacks": stacks, "build_plates": plates,
         "drawer": {"size": [_r(v) for v in plan.params.plate_size]},
-        "bed": {"size": [_r(v) for v in sp.bed_size]},
+        "bed": {"size": [_r(v) for v in sp.bed_size], "keepouts": [[_r(v) for v in z] for z in sp.keepouts]},
+        "printer": {"id": sp.printer, "name": get_printer(sp.printer).name, "height_mm": _r(sp.max_height)},
         "totals": {"pieces": sum(st.n for st in plan.stacks), "pieces_per_drawer": len(segments),
                    "build_plates": len(plates), "swaps": sum(bp["swaps"] for bp in plates)},
         "problems": _problems(plan, checks, sidx),
@@ -443,9 +459,9 @@ def export_stl_zip_bytes(e: Entry) -> bytes:
 
 
 def export_stem(cfg) -> str:
-    """gridstack_280x504_6sets (+ _lightweight). Also the 3MF Title."""
+    """gridstack_p2s_280x504_6sets (+ _lightweight). Also the 3MF Title."""
     style = "" if cfg["style"] == "standard" else f"_{cfg['style']}"
-    return f"gridstack_{cfg['width']:g}x{cfg['depth']:g}_{cfg['sets']}sets{style}"
+    return f"gridstack_{cfg['printer']}_{cfg['width']:g}x{cfg['depth']:g}_{cfg['sets']}sets{style}"
 
 
 # ============================================================================ HTTP

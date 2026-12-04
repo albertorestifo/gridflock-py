@@ -72,21 +72,47 @@ class StackParams:
                                         # 3 top layers, no ensure-vertical-shell); "slicer": process defaults
     flush_pla_to_petg: float = 230.0    # mm^3 flushed when switching plates -> separators (Bambu rule)
     flush_petg_to_pla: float = 700.0    # mm^3 flushed when switching separators -> plates (Bambu rule)
+    # printer (gridflock.printers): the literal defaults below are the Bambu Lab P2S; use
+    # StackParams.for_printer(id, ...) (or "printer" in from_dict) for another printer
+    printer: str = "p2s"
     bed_size: tuple = (256.0, 256.0)
     bed_margin: float = 0.25
     max_height: float = 256.0
+    keepouts: tuple = ()                # bed rects (x0, y0, x1, y1) no stack / prime tower may touch
+    keepout_clearance: float = 1.0      # gap kept to a keep-out zone
+    tower_min_depth: tuple | None = None  # (height, min depth) table of the slicer; None = P2S (_TOWER_MIN_DEPTH)
     min_bed_contact: float = 1000.0     # mm^2 of first-layer contact (warning only)
     density_pla: float = 1.24
     density_petg: float = 1.27
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "StackParams":
+        """Keys are field names; "printer" (an id from gridflock.printers) fills bed size, height,
+        keep-outs and tower rule from that printer, explicit keys still win."""
         d = dict(d or {})
         names = {f.name for f in fields(cls)}
         unknown = sorted(set(d) - names)
         if unknown:
             raise KeyError(f"unknown stacking parameter(s): {', '.join(unknown)}")
-        return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in d.items()})
+        d = {k: _tuple(v) if isinstance(v, list) else v for k, v in d.items()}
+        if "printer" in d:
+            return cls.for_printer(d.pop("printer"), **d)
+        return cls(**d)
+
+    @classmethod
+    def for_printer(cls, printer, **overrides) -> "StackParams":
+        """StackParams for a printer (id, name or gridflock.printers.Printer): bed size, height limit
+        (lowest nozzle), keep-out zones (bed_exclude_area + strips a nozzle cannot reach) and the
+        measured prime-tower depth rule. ``overrides`` win."""
+        from .printers import Printer, get_printer
+        pr = printer if isinstance(printer, Printer) else get_printer(printer)
+        if any(abs(v) > 1e-9 for v in pr.bed_origin):
+            raise ValueError(f"{pr.name}: printable area does not start at 0,0 ({pr.bed_origin})")
+        kw = {"printer": pr.id, "bed_size": tuple(float(v) for v in pr.bed_size),
+              "max_height": float(pr.max_height), "keepouts": tuple(tuple(r) for r in pr.keepouts()),
+              "tower_min_depth": tower_rule_for(pr.id)}
+        kw.update({k: _tuple(v) if isinstance(v, list) else v for k, v in overrides.items()})
+        return cls(**kw)
 
     def to_dict(self) -> dict:
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -94,6 +120,11 @@ class StackParams:
     @property
     def down_threshold(self) -> float:
         return -math.sin(math.radians(self.overhang_angle))
+
+
+def _tuple(v):
+    """JSON lists -> (nested) tuples, so StackParams stays hashable."""
+    return tuple(_tuple(x) for x in v) if isinstance(v, (list, tuple)) else v
 
 
 # ============================================================================ results
@@ -873,7 +904,8 @@ def search_segmentation(p: Params, sp: StackParams, H_layers: int, cap: int) -> 
                 continue   # a stack does not fit the bed: candidate scored out
             heights = [r[3] * H_layers * lh + (r[3] - 1) * n_sep * lh for r in rects]
             swaps = sum(2 * (max(rects[i][3] for (i, *_r) in b["items"]) - 1) for b in bins)
-            fits = all(r[0] <= sp.bed_size[0] - 2 * sp.bed_margin + 1e-9 or r[1] <= sp.bed_size[0] - 2 * sp.bed_margin + 1e-9
+            short, long_ = sorted(sp.bed_size)
+            fits = all(min(r[0], r[1]) <= short - 2 * sp.bed_margin + 1e-9 and max(r[0], r[1]) <= long_ - 2 * sp.bed_margin + 1e-9
                        for r in rects)
             biggest = max(d.size[0] * d.size[1] for d in descs)
             # user priorities: fewest build plates, then the biggest pieces that fit the bed
@@ -911,8 +943,22 @@ _TOWER_MIN_DEPTH = ((0.0, 0.0), (5.0, 5.0), (100.0, 20.0), (250.0, 40.0), (350.0
 CELL_FREE_SQUARE = 35.6
 
 
-def bambu_min_tower_depth(height: float) -> float:
-    pts = _TOWER_MIN_DEPTH
+# Per-printer tables; a printer not listed uses the P2S table. Re-measured by slicing 126 x 126 mm
+# stacks of 21 / 36 / 45 plates (100.2 / 172.2 / 215.4 mm; README "Printers"): tower body depth
+# 25.8 / 29.4 / 35.2 mm on A1, A1 mini (to 172 mm), A2L, X1 Carbon and H2S, the same as on P2S (H2S
+# is shallower, 21.3 mm, below 100 mm), so every single-nozzle printer uses the P2S rule:
+# the slicer's table (WipeTower::min_depth_per_height) is not per printer. X1 / P1 G-code is shifted
+# by their extruder_offset (0, 2); job.analyse_gcode adds it back, the tower itself is not offset.
+TOWER_RULES: dict = {}
+
+
+def tower_rule_for(printer_id: str):
+    """Measured (height, min depth) table for a printer, None = the P2S table."""
+    return TOWER_RULES.get(printer_id)
+
+
+def bambu_min_tower_depth(height: float, table=None) -> float:
+    pts = table or _TOWER_MIN_DEPTH
     for (h0, d0), (h1, d1) in zip(pts, pts[1:]):
         if height <= h1:
             return d0 + (d1 - d0) * (height - h0) / (h1 - h0)
@@ -924,7 +970,7 @@ def tower_size(sp: StackParams, height: float) -> tuple:
     """(width, depth) of the prime tower body the slicer will print for a plate this tall."""
     w = sp.tower_width
     d = sp.tower_depth if sp.tower_depth is not None else w
-    return w, max(d, bambu_min_tower_depth(height))
+    return w, max(d, bambu_min_tower_depth(height, sp.tower_min_depth))
 
 
 def _tower_box(sp: StackParams, height: float = 0.0):
@@ -949,6 +995,11 @@ def pack_stacks(rects, sp: StackParams) -> list:
     W, D = sp.bed_size
     m, gap = sp.bed_margin, sp.stack_spacing
     tm = sp.tower_outside_margin
+    zones = [tuple(float(v) for v in z) for z in sp.keepouts]   # printer keep-outs (empty on P2S)
+    zc = sp.keepout_clearance
+
+    def in_zone(r):
+        return any(overlaps(r, z, zc) for z in zones)
 
     def bin_height(boxes):
         return max((rects[b[0]][4] if len(rects[b[0]]) > 4 else 0.0) for b in boxes) if boxes else 0.0
@@ -967,11 +1018,15 @@ def pack_stacks(rects, sp: StackParams) -> list:
         pts = {(edge, edge)}
         for b in boxes:
             pts |= {(b[2] + g, b[1]), (b[0], b[3] + g), (b[2] + g, edge), (edge, b[3] + g)}
+        for z in zones:
+            xs = {edge} | {b[0] for b in boxes} | {b[2] + g for b in boxes}
+            ys = {edge} | {b[1] for b in boxes} | {b[3] + g for b in boxes}
+            pts |= {(z[2] + zc, y) for y in ys} | {(x, z[3] + zc) for x in xs}
         for (x, y) in sorted(pts, key=lambda t: (t[1], t[0])):
             r = (x, y, x + w, y + h)
-            if r[2] > W - edge + 1e-9 or r[3] > D - edge + 1e-9:
+            if r[0] < edge - 1e-9 or r[1] < edge - 1e-9 or r[2] > W - edge + 1e-9 or r[3] > D - edge + 1e-9:
                 continue
-            if all(not overlaps(r, b, g) for b in boxes):
+            if all(not overlaps(r, b, g) for b in boxes) and not in_zone(r):
                 return r
         return None
 
@@ -982,11 +1037,16 @@ def pack_stacks(rects, sp: StackParams) -> list:
         for b in rs:
             pts |= {(b[2] + tm, b[1]), (b[0], b[3] + tm), (b[0] - tm - tw, b[1]), (b[0], b[1] - tm - td),
                     (b[2] + tm, tm), (tm, b[3] + tm)}
+        for z in zones:
+            pts |= {(z[2] + zc, tm), (tm, z[3] + zc), (z[2] + zc, z[1]), (z[0], z[3] + zc),
+                    (z[0] - zc - tw, tm), (tm, z[1] - zc - td)}
+            for b in rs:
+                pts |= {(z[2] + zc, b[3] + tm), (b[2] + tm, z[3] + zc)}
         for (x, y) in sorted(pts, key=lambda t: (t[1], t[0])):
             r = (x, y, x + tw, y + td)
             if r[0] < tm - 1e-9 or r[1] < tm - 1e-9 or r[2] > W - tm + 1e-9 or r[3] > D - tm + 1e-9:
                 continue
-            if all(not overlaps(r, b, tm) for b in rs):
+            if all(not overlaps(r, b, tm) for b in rs) and not in_zone(r):
                 return r
         return None
 
@@ -1026,9 +1086,43 @@ def pack_stacks(rects, sp: StackParams) -> list:
         x0 = min(r[0] for r in allb); y0 = min(r[1] for r in allb)
         x1 = max(r[2] for r in allb); y1 = max(r[3] for r in allb)
         dx, dy = W / 2 - (x0 + x1) / 2, D / 2 - (y0 + y1) / 2
+        if zones:
+            dx, dy = _clear_shift(boxes, tb, dx, dy, W, D, m, tm, zones, zc, overlaps)
         items = [(x[0], (x[1] + x[3]) / 2 + dx, (x[2] + x[4]) / 2 + dy, x[5]) for x in boxes]
         out.append({"items": items, "tower_box": None if tb is None else (tb[0] + dx, tb[1] + dy, tb[2] + dx, tb[3] + dy)})
     return out
+
+
+def _clear_shift(boxes, tb, dx, dy, W, D, m, tm, zones, zc, overlaps):
+    """The shift of a packed arrangement closest to (dx, dy) (centred on the bed) that keeps every
+    stack and the tower in the bed and out of the keep-out zones. (0, 0), the packer's own
+    placement, is always valid."""
+    def ok(sx, sy):
+        for b in boxes:
+            r = (b[1] + sx, b[2] + sy, b[3] + sx, b[4] + sy)
+            if r[0] < m - 1e-9 or r[1] < m - 1e-9 or r[2] > W - m + 1e-9 or r[3] > D - m + 1e-9:
+                return False
+            if any(overlaps(r, z, zc) for z in zones):
+                return False
+        if tb is not None:
+            r = (tb[0] + sx, tb[1] + sy, tb[2] + sx, tb[3] + sy)
+            if r[0] < tm - 1e-9 or r[1] < tm - 1e-9 or r[2] > W - tm + 1e-9 or r[3] > D - tm + 1e-9:
+                return False
+            if any(overlaps(r, z, zc) for z in zones):
+                return False
+        return True
+    if ok(dx, dy):
+        return dx, dy
+    n = 40
+    best = (0.0, 0.0)
+    bd = dx * dx + dy * dy
+    for i in range(n + 1):
+        for j in range(n + 1):
+            sx, sy = dx * i / n, dy * j / n
+            d = (dx - sx) ** 2 + (dy - sy) ** 2
+            if d < bd - 1e-12 and ok(sx, sy):
+                best, bd = (sx, sy), d
+    return best
 
 
 # ============================================================================ one stack
@@ -1361,6 +1455,11 @@ def _choose_tower(sts, sp, warnings, height=0.0):
         b = union2d(s_["projs"]).bounds()
         boxes.append((b[0] - m, b[1] - m, b[2] + m, b[3] + m))
     blocked = offset(occupied, m)
+    zc = sp.keepout_clearance
+    for z in sp.keepouts:   # printer keep-out zones (none on P2S)
+        zr = (z[0] - zc, z[1] - zc, z[2] + zc, z[3] + zc)
+        boxes.append(zr)
+        blocked = blocked + mf.CrossSection.square((zr[2] - zr[0], zr[3] - zr[1])).translate((zr[0], zr[1]))
     xs = np.arange(m, sp.bed_size[0] - m - fx + 1e-9, 1.0)
     ys = np.arange(m, sp.bed_size[1] - m - fy + 1e-9, 1.0)
     cand = []

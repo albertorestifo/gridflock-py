@@ -18,7 +18,7 @@ uv run gridflock-web            # configurator at http://127.0.0.1:8765
 uv run gridflock-stack jobs/dod.json --slice   # build + check + slice a job
 ```
 
-`--slice` needs Bambu Studio installed at `/Applications/BambuStudio.app`. It slices the generated 3MF with the Bambu Studio CLI and checks the G-code. It checks that separator layers print only with filament 2, that the number of tool changes is as expected, and that the prime tower lands where it was placed.
+`--slice` needs Bambu Studio installed at `/Applications/BambuStudio.app`. It slices the generated 3MF with the Bambu Studio CLI and checks the G-code. It checks that separator layers print only with filament 2, that the number of tool changes is as expected, that the prime tower lands where it was placed, that every extrusion is on the bed and outside the printer's keep-out zones, and that no bridge spans more than 6 mm unsupported.
 
 ## Stacked printing
 
@@ -51,7 +51,50 @@ Design notes: [docs/stacking-design.md](docs/stacking-design.md). Material study
 
 ### Jobs
 
-A job is a JSON file; see `jobs/`. `jobs/dod.json` is a 280×504 mm drawer on a Bambu P2S, 6 sets. It produces one build plate with three stacks, about 575 g and 22 h according to the slicer. A `custom_stack` block stacks an explicit list of pieces, which is useful for finishing a partially printed set. `jobs/adhoc-480x504-rest.json` is an example.
+A job is a JSON file; see `jobs/`. A top-level `"printer"` picks the printer (see [Printers](#printers); default `p2s`). `jobs/dod.json` is a 280×504 mm drawer on a Bambu P2S, 6 sets. It produces one build plate with three stacks, about 575 g and 22 h according to the slicer. A `custom_stack` block stacks an explicit list of pieces, which is useful for finishing a partially printed set. `jobs/adhoc-480x504-rest.json` is an example.
+
+## Printers
+
+The printer list is built from the installed Bambu Studio profile library (`src/gridflock/printers.py`): every `Bambu Lab … 0.4 nozzle` machine preset with `instantiation: true`, flattened along its `inherits` chain. For each printer it records the machine preset, the `0.20mm Standard @BBL …` process, the `Bambu PLA Basic` and `Bambu PETG Basic` presets that list that machine in `compatible_printers` (P1S, X1 and X1E use the `@BBL X1C` process and PETG presets), the printable area and height, the exclude zones, the extruder count and the default bed type. The library is found at `GRIDFLOCK_BAMBU_PROFILES`, then the Bambu Studio user profile folder, then the app bundle. The container fetches it from Bambu Studio `v02.09.02.62` at build time.
+
+`StackParams.for_printer(id)` (or `"printer"` in a job) sets the bed size, the height limit (the lowest nozzle's), the keep-out zones and the prime-tower rule. The 3MF gets that printer's presets. The PLA/PETG material defaults and the plate profile (12 % crosshatch etc.) are the same on every printer.
+
+**Bed zones**
+
+| zone | printers | handling |
+|---|---|---|
+| `bed_exclude_area` | X1, X1 Carbon, X1E, P1S, P1P (18 × 28 mm, front left) | hard keep-out: no stack and no prime tower within 1 mm of it (check B7, G-code check) |
+| `wrapping_exclude_area` | P2S, H2S, H2D, H2C | recorded, not reserved. Bambu Studio only reserves it with `enable_wrapping_detection` on, which is off in every system process and in the exported projects. The P2S DoD job overlaps it and slices without conflict. |
+| `head_wrap_detect_zone` | A1, A1 mini, A2L | recorded, not reserved. When an object covers it, the time-lapse G-code skips its nozzle-clump probe (`{if !in_head_wrap_detect_zone}`). |
+
+X1 and P1 G-code is shifted by their `extruder_offset` (0, 2 mm). The G-code checks add it back.
+
+**Prime tower depth.** The tower deepens with print height. Re-measured by slicing 126 × 126 mm stacks of 21, 36 and 45 plates (100, 172 and 215 mm). On A1, A1 mini, A2L, X1 Carbon and H2S the tower body is 25.8, 29.4 and 35.2 mm deep, the same as on P2S, so every printer uses the P2S rule. The H2S tower is shallower below 100 mm (21.3 mm); the rule over-reserves there, which is safe. A1 mini was measured to 172 mm (its height limit is 180 mm).
+
+**Verification** (`uv run python tests/printer_matrix.py`, results in `out/printers/printers.json`). Every printer in the dropdown, standard style, sliced with the Bambu Studio 02.09.02.62 CLI. *small*: a 150 × 150 mm drawer, 1 set; one plate per stack, so no filament swap and no tower. *full*: a (2 × bed width − 8) × (bed depth − 4) mm drawer, 3 sets; bed-sized pieces, stacks, and a prime tower. Every row: engine checks PASS and slice PASS. Slice PASS means T0/T1 on the expected layers, tool changes as planned, the tower inside its reserved spot, every extrusion on the bed and none in a keep-out zone, and the longest unsupported bridge at most 6 mm.
+
+| printer | bed (mm) | small | full: drawer, plates | height | tool changes | T1 / T0 layers | tower | max bridge |
+|---|---|---|---|---|---|---|---|---|
+| P2S | 256 × 256 × 256 | PASS | PASS 504 × 252, 1 | 28.2 | 10 | 15 / 126 | in cell | 4.7 |
+| P1S | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 5.3 |
+| X1 Carbon | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 5.3 |
+| X1 | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 5.3 |
+| X1E | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 5.3 |
+| A1 | 256 × 256 × 256 | PASS | PASS 504 × 252, 1 | 28.2 | 10 | 15 / 126 | in cell | 5.2 |
+| A1 mini | 180 × 180 × 180 | PASS | PASS 352 × 176, 1 | 28.2 | 10 | 15 / 126 | in cell | 5.2 |
+| A2L | 330 × 320 × 325 | PASS | PASS 640 × 316, 1 (see note) | 42.6 | 16 | 24 / 189 | in cell | 4.9 |
+| H2S | 340 × 320 × 340 | PASS | PASS 672 × 316, 1 | 28.2 | 10 | 15 / 126 | in cell | 5.0 |
+
+**A2L substitution:** the uniform A2L full drawer, 652 × 316, fails the bridge gate, so `tests/printer_matrix.py` with no arguments reports 17/18. The table row is `tests/printer_matrix.py a2l --only full --full-size 640 316`. It has a 10.2 mm span on the top layers of build plate 1, which carries a 210.5 mm and a 21.5 mm wide stack. The same drawer fails the same way on H2S, so the cause is that segmentation, not the printer. 640 × 316 passes.
+
+**Not offered**
+
+- **P1P**: the profiles have no `Bambu PLA Basic` preset compatible with it.
+- **H2D, H2C, X2D** (two nozzles) and **H3C, P3C** (hotend changers): their stock process turns on `enable_tower_interface_features`, which widens the prime tower in a way that can't be predicted. With `prime_tower_width` 26 / 35 / 50 the H2D printed 43 / 44.5 / 59.5 mm. The bed-filling job failed the tower check on all five. Turning the option off makes H2D slice PASS, including the bed-filling job, but that changes a Bambu default, so it is not shipped.
+- **H2D Pro** (two nozzles, interface features off by default): the small and bed-filling (28 mm) jobs slice PASS. Its prime tower deepens faster with height than on the single-nozzle printers: the body is 42.8 mm deep at 215 mm (35.2 on the others), and a 172 mm stack gave a wipe-tower / object G-code conflict. It stays out until that rule is measured.
+- The multi-nozzle support itself is implemented, and the PLA/PETG assignment slices as intended. `printer_export` writes `filament_map = [1, 2]`. `write_bambu_3mf` writes the per-plate `filament_map_mode = Manual` and `filament_maps`; Bambu Studio's "Auto For Flush" mapping overrides the project-level keys alone. The G-code header confirms `filament_map = 1,2`, `Manual`. The strips one nozzle cannot reach (`extruder_printable_area`) are keep-outs, and the height limit is the lower nozzle's.
+
+`printers.VERIFIED` is the dropdown list. The web page offers it, intersected with what the installed profiles provide.
 
 ## Lightweight styles
 

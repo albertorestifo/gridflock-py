@@ -7,7 +7,7 @@ const $ = (id) => document.getElementById(id);
 const DEBOUNCE_MS = 350;
 const DEFAULT_BED = [256, 256];
 // Short names for the config in the URL hash, so a configured page can be shared or reloaded.
-const HASH_KEYS = { width: 'w', depth: 'd', sets: 'n', style: 'style' };
+const HASH_KEYS = { width: 'w', depth: 'd', sets: 'n', style: 'style', printer: 'printer' };
 
 const app = $('app');
 const viewportEl = $('viewport');
@@ -160,6 +160,7 @@ function showModel(scene, view) {
       mode: 'stack', // every stack of one build plate, in bed coordinates
       bed: (plan.bed && plan.bed.size) || DEFAULT_BED,
       tower: bp && bp.swaps ? bp.prime_tower : null, // one filament only: the slicer prints no tower
+      keepouts: (plan.bed && plan.bed.keepouts) || [],
       limit: bp ? (bp.height_limit_mm ?? DEFAULT_HEIGHT_LIMIT) : DEFAULT_HEIGHT_LIMIT,
     });
   }

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GridStack: Gridfinity baseplates sized to your drawer</title>
-<meta name="description" content="GridStack makes Gridfinity baseplates that fill your drawer exactly, split to fit a Bambu Lab P2S and stacked so a whole drawer prints in one go. Based on GridFlock by yawkat.">
+<meta name="description" content="GridStack makes Gridfinity baseplates that fill your drawer exactly, split to fit your Bambu Lab printer and stacked so a whole drawer prints in one go. Based on GridFlock by yawkat.">
 <meta name="application-name" content="GridStack">
 <meta property="og:title" content="GridStack">
 <meta property="og:description" content="Gridfinity baseplates sized to your drawer, printed in stacks.">
@@ -89,11 +89,19 @@
         <p class="field-error" id="e-style" role="alert"></p>
       </fieldset>
 
+      <fieldset class="block" data-field="printer">
+        <legend><label for="f-printer">Printer</label></legend>
+        <div class="select-wrap">
+          <select id="f-printer" class="select" aria-describedby="e-printer h-printer"></select>
+        </div>
+        <p class="field-error" id="e-printer" role="alert"></p>
+        <p class="help" id="h-printer">Your Bambu Lab printer. Pieces are sized to its bed (width × depth × height) and the 3MF uses its Bambu Studio presets.</p>
+      </fieldset>
+
       <p class="form-error" id="formError" role="alert" hidden></p>
 
       <div class="block fixed-info">
         <dl>
-          <div><dt>Printer</dt><dd>Bambu Lab P2S <span class="muted">(256 × 256 × 256 mm)</span></dd></div>
           <div><dt>Materials</dt><dd>PLA plates + PETG separators</dd></div>
         </dl>
         <p class="help">Thin PETG sheets are printed between the PLA plates so the stack pulls apart afterwards. In Bambu Studio, filament 1 is the PLA and filament 2 is the PETG.</p>

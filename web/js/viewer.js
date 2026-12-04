@@ -163,7 +163,7 @@ export function createViewer({ canvas, container, labelsEl, onHover }) {
   const fmt = (v) => String(+(+v).toFixed(2));
 
   // ---------- decor ----------
-  function buildStackDecor({ bed, tower, limit }) {
+  function buildStackDecor({ bed, tower, limit, keepouts = [] }) {
     const [bx, by] = bed;
     const z = -0.06;
     const plate = new THREE.Mesh(
@@ -188,6 +188,13 @@ export function createViewer({ canvas, container, labelsEl, onHover }) {
         COLORS.limit, { dashed: true, segments: true, opacity: 0.55 },
       ));
       addLabel(`Printer height ${fmt(limit)} mm`, [0, 0, limit], 'label-limit');
+    }
+
+    // printer keep-out zones (e.g. the X1 / P1 front-left corner): nothing is placed there
+    for (const [x0, y0, x1, y1] of keepouts) {
+      const kz = 0.04;
+      decorGroup.add(lineLoop([[x0, y0, kz], [x1, y0, kz], [x1, y1, kz], [x0, y1, kz]], COLORS.limit, { dashed: true }));
+      addLabel('Keep-out', [(x0 + x1) / 2, (y0 + y1) / 2, 0], 'label-limit');
     }
 
     if (tower) {
@@ -272,7 +279,7 @@ export function createViewer({ canvas, container, labelsEl, onHover }) {
   /**
    * gltfScene: result.scene of GLTFLoader. opts:
    *   mode 'layout': {drawer:[x,y], colorOf(segmentId) -> hex number}
-   *   mode 'stack':  {bed:[x,y], tower:{x,y,w,d}|null, limit:number}
+   *   mode 'stack':  {bed:[x,y], tower:{x,y,w,d}|null, limit:number, keepouts:[[x0,y0,x1,y1]]}
    */
   function setModel(gltfScene, opts) {
     clearGroup(modelGroup);

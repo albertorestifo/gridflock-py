@@ -413,6 +413,19 @@ def check_build_plate(bpl, plan: StackPlan) -> dict:
             bbox=[round(float(v), 4) for v in (lo[0], lo[1], hi[0], hi[1])])
     rep.add("B3", "build plate height ≤ max_height", PASS if hi[2] <= sp.max_height + Z_TOL else FAIL,
             height=float(hi[2]))
+    # printer keep-out zones (bed_exclude_area, strips a nozzle cannot reach): no part, no tower
+    zones = [tuple(float(v) for v in z) for z in sp.keepouts]
+    if zones:
+        zcs = union2d([mf.CrossSection.square((z[2] - z[0], z[3] - z[1])).translate((z[0], z[1])) for z in zones])
+        hit_parts = area(union2d(projs) ^ zcs)
+        hit_tower = 0.0
+        if bpl.tower is not None:
+            t = bpl.tower
+            hit_tower = area(mf.CrossSection.square((t.width + 2 * t.brim, t.depth + 2 * t.brim)).translate(
+                (t.corner[0] - t.brim, t.corner[1] - t.brim)) ^ zcs)
+        rep.add("B7", "nothing in the printer's keep-out zones (stacks and prime tower incl. brim)",
+                PASS if hit_parts < 1e-6 and hit_tower < 1e-6 else FAIL, zones=[list(z) for z in zones],
+                parts_overlap_mm2=hit_parts, tower_overlap_mm2=hit_tower)
     # one tower, clear of every stack
     t = bpl.tower
     if t is None:

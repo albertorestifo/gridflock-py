@@ -151,6 +151,22 @@ a:hover { color: var(--accent-hover); }
 .choice-body { display: grid; gap: 1px; }
 .choice-body span { color: var(--text-2); font-size: 13px; }
 
+.select-wrap { position: relative; display: flex; }
+.select {
+  width: 100%; min-width: 0; height: 40px; padding: 0 36px 0 12px;
+  border: 1px solid var(--line-strong); border-radius: var(--r);
+  background: var(--bg-raised); font-size: 15px; cursor: pointer;
+  appearance: none; -webkit-appearance: none;
+  transition: border-color 120ms, box-shadow 120ms;
+}
+.select-wrap::after {
+  content: ""; position: absolute; right: 14px; top: 50%; width: 7px; height: 7px; margin-top: -5px;
+  border-right: 1.5px solid var(--text-2); border-bottom: 1.5px solid var(--text-2);
+  transform: rotate(45deg); pointer-events: none;
+}
+.select:hover { border-color: var(--text-3); }
+.select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
 .fixed-info { padding-top: 18px; border-top: 1px solid var(--line); }
 .fixed-info dl { display: grid; gap: 6px; }
 .fixed-info dl > div { display: grid; grid-template-columns: 76px 1fr; gap: 8px; }

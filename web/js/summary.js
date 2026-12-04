@@ -24,14 +24,14 @@ function howToPrint(plan) {
   const stacked = plan.totals.swaps > 0;
   const many = plan.totals.build_plates > 1;
   const steps = [
-    ['Open the 3MF in Bambu Studio.', many
+    ['Open the 3MF in Bambu Studio.', (plan.printer ? `It is set up for the ${plan.printer.name}. ` : '') + (many
       ? `It has ${plan.totals.build_plates} build plates, already arranged. Print them one after the other.`
-      : 'Everything is already arranged on the build plate. Leave it where it is.'],
+      : 'Everything is already arranged on the build plate. Leave it where it is.')],
     stacked
       ? ['Check the filaments.', 'Filament 1 is PLA for the plates, filament 2 is PETG for the thin separator sheets. Pick the spools you loaded for each.']
       : ['Check the filament.', 'This job is a single layer of plates, so only filament 1 (PLA) is used.'],
     ['Leave supports off.', stacked ? 'The PETG sheets do that job. Keep the prime tower where it is.' : 'The plates print flat on the bed.'],
-    ['Use dry filament and leave the door open.', stacked ? 'Damp PETG strings and can fuse to the PLA. An open door keeps PLA from overheating.' : 'An open door keeps PLA from overheating.'],
+    ['Use dry filament and leave the door open', stacked ? '(if your printer has one). Damp PETG strings and can fuse to the PLA. An open door keeps PLA from overheating.' : '(if your printer has one). An open door keeps PLA from overheating.'],
   ];
   if (stacked) steps.push(['Pull the stack apart.', 'When it has cooled, separate the plates and peel off the PETG sheets.']);
   return h('ol', { class: 'steps' }, ...steps.map(([lead, rest]) => h('li', {}, h('strong', { text: lead }), ` ${rest}`)));

@@ -272,6 +272,7 @@ def build_project_settings(
     material_defaults: Mapping[str, Any] | str | None = "auto",
     filament_settings: Sequence[Mapping[str, Any] | None] | None = None,
     flush_volumes: Mapping[tuple[int, int], float] | None = None,
+    filament_map: Sequence[int] | None = None,
 ) -> dict:
     """Build a flattened ``Metadata/project_settings.config`` dict from Bambu system presets.
 
@@ -280,6 +281,9 @@ def build_project_settings(
     ``flush_volumes[(from, to)]`` (1-based filament pair, mm^3). ``material_defaults="auto"``
     applies :data:`MIXED_PLA_PETG_DEFAULTS` when filament 1 is PLA and filament 2 is PETG.
     ``flush_volume`` is the fallback for pairs nobody specified.
+    ``filament_map[i]`` is the 1-based extruder (nozzle) of filament ``i+1`` on printers with
+    several extruders; it is written with ``filament_map_mode = "Manual"`` (None: every filament
+    on extruder 1, as on single-nozzle printers).
     """
     n_fil = len(filament_names)
     if n_fil < 1:
@@ -372,7 +376,7 @@ def build_project_settings(
             "filament_ids": [str(f.get("filament_id", "")) for f in fils],
             "filament_colour": colors,
             "filament_multi_colour": colors,
-            "filament_map": ["1"] * n_fil,
+            "filament_map": ["1"] * n_fil if filament_map is None else [str(int(e)) for e in filament_map],
             "flush_volumes_matrix": flush,
             "flush_volumes_vector": ["140"] * (2 * n_fil),
             "print_compatible_printers": _as_list(proc.get("compatible_printers", [printer])),
@@ -432,6 +436,10 @@ def build_project_settings(
                 fil_diff[i].append(k)
         else:
             proc_diff.append(k)
+    if filament_map is not None:
+        if len(filament_map) != n_fil:
+            raise ValueError("filament_map needs one extruder per filament")
+        cfg["filament_map_mode"] = "Manual"
     cfg["different_settings_to_system"] = (
         [";".join(sorted(proc_diff))] + [";".join(sorted(d)) for d in fil_diff] + [";".join(sorted(mach_diff))]
     )
@@ -439,6 +447,9 @@ def build_project_settings(
     # Per-plate prime tower positions (plate-local left-front corner).
     xs, ys = [], []
     default_xy = (15.0, 220.0)  # PrintConfig.cpp defaults for wipe_tower_x / wipe_tower_y
+    bed_w, bed_d = _bed_size(cfg)
+    if bed_d < 256.0:  # smaller beds (A1 mini): keep the fallback tower on the bed
+        default_xy = (15.0, max(15.0, bed_d - 36.0))
     for p in range(max(1, n_plates)):
         xy = None
         if prime_tower_xy is not None and p < len(prime_tower_xy):
@@ -546,6 +557,7 @@ def write_bambu_3mf(
     material_defaults: Mapping[str, Any] | str | None = "auto",
     filament_settings: Sequence[Mapping[str, Any] | None] | None = None,
     flush_volumes: Mapping[tuple[int, int], float] | None = None,
+    filament_map: Sequence[int] | None = None,
 ) -> Path:
     """Write a Bambu Studio project with one or more objects per plate.
 
@@ -566,6 +578,11 @@ def write_bambu_3mf(
     support-style flush volumes, no flushing into objects/infill). Override single values with
     ``filament_settings=[{...}, {...}]``, ``flush_volumes={(1, 2): v, (2, 1): v}`` or
     ``extra_settings``; pass ``material_defaults=None`` to keep the plain system presets.
+
+    ``filament_map`` (several-nozzle printers, e.g. ``[1, 2]``): extruder of each filament. Bambu
+    Studio takes the assignment from each plate's ``filament_map_mode`` / ``filament_maps``
+    metadata in model_settings.config (the project-level keys alone are overridden by its "Auto
+    For Flush" mapping when slicing), so both are written.
     """
     path = Path(path)
     plates = [list(p) for p in plates]
@@ -582,6 +599,7 @@ def write_bambu_3mf(
             prime_tower_brim_width=prime_tower_brim_width, prime_tower_rib_wall=prime_tower_rib_wall,
             flush_volume=flush_volume, extra_settings=extra_settings, profiles_dir=profiles_dir,
             material_defaults=material_defaults, filament_settings=filament_settings, flush_volumes=flush_volumes,
+            filament_map=filament_map,
         )
     else:
         cfg = dict(project_settings)
@@ -686,6 +704,9 @@ def write_bambu_3mf(
         name = plate_names[pi] if plate_names and pi < len(plate_names) else ""
         ms.append(_meta("plater_name", name, "    "))
         ms.append(_meta("locked", "false", "    "))
+        if filament_map is not None:
+            ms.append(_meta("filament_map_mode", "Manual", "    "))
+            ms.append(_meta("filament_maps", " ".join(str(int(e)) for e in filament_map), "    "))
         for rid in rids:
             ms.append("    <model_instance>\n")
             ms.append(_meta("object_id", rid, "      "))

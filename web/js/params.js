@@ -1,5 +1,5 @@
-// The drawer form: width, depth, number of drawers, plate style. The markup is in index.html;
-// ranges and defaults come from GET /api/schema so the page and the server agree.
+// The drawer form: width, depth, number of drawers, plate style, printer. The markup is in index.html;
+// ranges, defaults and the printer list come from GET /api/schema so the page and the server agree.
 
 export const fmtNum = (v) => (Number.isFinite(v) ? String(+(+v).toFixed(3)) : '');
 
@@ -100,6 +100,24 @@ export function createParamPanel(form, schema, { onChange, onInvalid }) {
     onChange('style', r.value);
   }));
 
+  // Printer dropdown: options (only printers verified by slicing) from the schema.
+  const printerSelect = form.querySelector('#f-printer');
+  const printerField = fields.get('printer');
+  if (printerSelect && printerField) {
+    printerSelect.replaceChildren(...printerField.options.map((o) => {
+      const opt = document.createElement('option');
+      opt.value = o.value;
+      opt.textContent = o.hint ? `${o.short || o.label}  ·  ${o.hint}` : o.label;
+      opt.title = o.label;
+      return opt;
+    }));
+    printerSelect.addEventListener('change', () => {
+      server.delete('printer');
+      showError('printer', '');
+      onChange('printer', printerSelect.value);
+    });
+  }
+
   form.addEventListener('submit', (e) => e.preventDefault());
 
   return {
@@ -110,6 +128,7 @@ export function createParamPanel(form, schema, { onChange, onInvalid }) {
         showError(f.name, '');
       }
       form.querySelectorAll('input[name="style"]').forEach((r) => { r.checked = r.value === config.style; });
+      if (printerSelect && config.printer) printerSelect.value = config.printer;
     },
     hasLocalErrors: () => local.size > 0,
     /** Show a server rejection next to its field, or under the form when it is about the drawer as a whole. */
