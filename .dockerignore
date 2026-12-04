@@ -1,0 +1,13 @@
+.venv
+.git
+out
+upstream
+parity
+parity_extra
+analysis
+scratch-3mf
+tests
+docs
+web/screenshots
+**/__pycache__
+.pytest_cache

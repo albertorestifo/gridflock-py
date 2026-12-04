@@ -169,7 +169,8 @@ class StackObject:
 
 def find_profiles_dir(profiles_dir: str | os.PathLike | None = None) -> Path:
     """Return the Bambu Studio ``BBL`` profile directory (machine/, process/, filament/)."""
-    candidates = [profiles_dir] if profiles_dir else list(_PROFILE_DIR_CANDIDATES)
+    env = os.environ.get("GRIDFLOCK_BAMBU_PROFILES")  # e.g. a container with profiles fetched at build
+    candidates = [profiles_dir] if profiles_dir else ([env] if env else []) + list(_PROFILE_DIR_CANDIDATES)
     for cand in candidates:
         p = Path(os.path.expanduser(str(cand)))
         if (p / "machine").is_dir() and (p / "filament").is_dir() and (p / "process").is_dir():

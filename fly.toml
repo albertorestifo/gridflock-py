@@ -1,0 +1,25 @@
+app = "gridflock-py"
+primary_region = "ams"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Scale to zero when idle; the first request after a stop takes a few seconds to boot.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    grace_period = "20s"
+    interval = "30s"
+    timeout = "5s"
+    method = "GET"
+    path = "/api/schema"
+
+[[vm]]
+  # Geometry + stacking checks are CPU/RAM heavy; 2 GB keeps large lattice/hollow plans safe.
+  size = "shared-cpu-2x"
+  memory = "2gb"
