@@ -133,7 +133,7 @@ def main():
     res.sort(key=lambda r: r["case"])
     (OUT / "matrix.json").write_text(json.dumps(res, indent=1, default=str))
     bad = [r for r in res if r.get("error") or r.get("uncovered_down_faces") or r.get("slice") not in (None, "PASS")
-           or (r.get("checks") != "PASS" and not r["case"].count("-hollow-"))]
+           or r.get("checks") != "PASS"]
     print(f"\n{len(res)} cases, {len(bad)} unexpected problems")
     sys.exit(1 if bad else 0)
 

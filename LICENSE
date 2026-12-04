@@ -1,7 +1,7 @@
 MIT License
 
 Copyright (c) 2026 Alberto Restifo
-Copyright (c) GridFlock contributors (https://github.com/yawkat/GridFlock)
+Copyright (c) 2026 Jonas Konrad (GridFlock, https://github.com/yawkat/GridFlock)
 Copyright (c) 2023 Kenneth Hodson (gridfinity-rebuilt-openscad profile constants)
 
 This project is a Python port and extension of GridFlock, which is dual-licensed
