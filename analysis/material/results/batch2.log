@@ -1,0 +1,10 @@
+std_nolip      checks PASS slice PASS PLA 672.0 (model 630.2) PETG 66.1 (model 53.1) time 26.24 h  H [85.8] [plan 1s slice 61s]
+std_top35      checks PASS slice PASS PLA 463.9 (model 426.2) PETG 93.8 (model 80.8) time 19.61 h  H [64.2] [plan 1s slice 34s]
+std_top30      checks PASS slice PASS PLA 396.3 (model 360.0) PETG 97.6 (model 84.5) time 15.22 h  H [57.0] [plan 1s slice 32s]
+lowpro         checks PASS slice PASS PLA 377.8 (model 341.5) PETG 82.5 (model 69.4) time 13.01 h  H [57.0] [plan 1s slice 32s]
+lat_rib08      checks PASS slice PASS PLA 285.2 (model 248.8) PETG 64.3 (model 51.2) time 11.91 h  H [57.0] [plan 1s slice 26s]
+lat_post10     checks PASS slice PASS PLA 304.2 (model 267.8) PETG 68.3 (model 55.3) time 12.39 h  H [57.0] [plan 2s slice 23s]
+lat_rim2       checks PASS slice PASS PLA 306.1 (model 269.7) PETG 68.7 (model 55.6) time 13.55 h  H [57.0] [plan 2s slice 32s]
+lat_top28: ERROR ValueError: tip slice 0.4 did not change the plate height as expected (2.8 -> 2.5); a geometry option overrides stacked_print_slice
+lat_inf0       checks PASS slice PASS PLA 262.0 (model 225.7) PETG 69.8 (model 56.7) time 11.15 h  H [57.0] [plan 2s slice 29s]
+lat_sep2       checks PASS slice PASS PLA 311.3 (model 275.0) PETG 48.2 (model 37.8) time 12.06 h  H [53.6] [plan 1s slice 25s]

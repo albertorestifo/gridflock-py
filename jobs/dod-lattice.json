@@ -1,0 +1,20 @@
+{
+  "name": "dod-lattice",
+  "out_dir": "out",
+  "params": {
+    "plate_size": [
+      280,
+      504
+    ],
+    "bed_size": [
+      256,
+      256
+    ],
+    "connector_intersection_puzzle": false,
+    "numbering": false,
+    "segment_strategy": "max",
+    "lightweight_style": 1
+  },
+  "sets": 6,
+  "stack": {}
+}

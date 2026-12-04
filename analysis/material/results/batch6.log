@@ -1,0 +1,2 @@
+default_lat_solidsep checks PASS slice PASS PLA 234.0 (model 197.7) PETG 88.7 (model 75.6) time 11.04 h  H [57.0] [plan 2s slice 34s]
+aggr_lat_solidsep checks PASS slice PASS PLA 228.7 (model 197.7) PETG 59.1 (model 50.4) time 9.73 h  H [53.6] [plan 1s slice 18s]

@@ -1,0 +1,27 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# parity_extra caches (rendered upstream references / echo plans)
+parity_extra/ref/
+parity_extra/seg_cache/
+parity_extra/plan_cache/
+
+# generated outputs and caches
+out/
+parity/ref/
+parity/parity-report.json
+scratch-3mf/
+analysis/material/variants/
+analysis/material/snap/
+analysis/material/results/*.json
+.pytest_cache/
+.DS_Store
+*.gcode

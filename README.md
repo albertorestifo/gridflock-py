@@ -1,0 +1,91 @@
+# GridFlock (Python)
+
+A Python port of [GridFlock](https://github.com/yawkat/GridFlock), the Gridfinity baseplate generator, with three additions:
+
+- **Two-material stacked printing.** Each stack is exported as one Bambu Studio object with two parts: the PLA plates and the PETG separator layers between them. You assign the filaments per part and turn slicer supports off.
+- **Lightweight plate styles**, like lattice or hollow with a bottom skin. There are also lean print settings that roughly cut the filament used for a full drawer by a quarter.
+- **A local web configurator** with a live 3D preview. It has views per build plate, an explode slider and section cuts.
+
+The geometry is built with [manifold3d](https://github.com/elalish/manifold). For upstream's own options, the port matches the OpenSCAD original 1:1; see [Parity](#parity).
+
+## Quick start
+
+```bash
+git clone --recursive https://github.com/albertorestifo/gridflock-py.git
+cd gridflock-py
+uv sync
+uv run gridflock-web            # configurator at http://127.0.0.1:8765
+uv run gridflock-stack jobs/dod.json --slice   # build + check + slice a job
+```
+
+`--slice` needs Bambu Studio installed at `/Applications/BambuStudio.app`. It slices the generated 3MF with the Bambu Studio CLI and checks the G-code. It checks that separator layers print only with filament 2, that the number of tool changes is as expected, and that the prime tower lands where it was placed.
+
+## Stacked printing
+
+Upstream prints a stack as a single body with air gaps between the plates, so it relies on slicer-generated supports. Here every stack is made of:
+
+| part | filament | content |
+|---|---|---|
+| `plates` | 1 (PLA) | every plate, flipped upside down, on the layer grid |
+| `separators` | 2 (PETG) | 3-layer interface under each plate, printed solid |
+
+How the stack is built:
+
+- **Separators** are computed from the meshes themselves: every down-facing plate surface above the bed gets PETG directly beneath it, at zero Z gap. PLA and PETG do not bond, so the plates come apart cleanly.
+- **Build plate use** is driven by the `max` segment strategy:
+  - the fewest build plates come first;
+  - after that, the biggest pieces that fit the bed;
+  - several stacks are packed onto one build plate, rotated if that helps;
+  - tall, thin stacks are split, controlled by `max_stack_aspect`.
+- **One prime tower per build plate.** It sits inside an empty Gridfinity cell column when there is one.
+- **Bambu wiki PLA/PETG settings** are written into the 3MF: PLA at 230 °C, PETG at 250 °C, bed at 60 °C, flush volumes of 230/700 mm³, and no flushing into objects.
+- **Automated checks** run in `stack_checks.py`:
+  - plates and separators do not overlap;
+  - every plate is covered and every separator is supported;
+  - all heights sit on the layer grid;
+  - no layer needs both filaments;
+  - the tower column is free;
+  - everything fits within the bed and height limits.
+
+Design notes: [docs/stacking-design.md](docs/stacking-design.md). Material study: [docs/material-analysis.md](docs/material-analysis.md).
+
+### Jobs
+
+A job is a JSON file; see `jobs/`. `jobs/dod.json` is a 280×504 mm drawer on a Bambu P2S, 6 sets. It produces one build plate with three stacks, about 575 g and 22 h according to the slicer. A `custom_stack` block stacks an explicit list of pieces, which is useful for finishing a partially printed set. `jobs/adhoc-480x504-rest.json` is an example.
+
+## Lightweight styles
+
+| option | effect |
+|---|---|
+| `lightweight_style=1` (lattice) | corner posts and ribs, 3 mm tall, about 50% of standard volume |
+| `hollow` + `hollow_bottom_skin` | upstream's skeletonized plate, made stackable |
+| `plate_top` | low-profile plate (2.6–4.65 mm) |
+| `remove_bottom_lip` | on by default for stacked jobs |
+| `plate_print_profile="lean"` | per-part settings: 0% infill, 3 top layers |
+
+See [docs/lightweight/](docs/lightweight/) for renders and the bin-fit analysis.
+
+## Parity
+
+`upstream/` is a git submodule pinned to the upstream commit used for verification.
+
+```bash
+(cd upstream && mkdir -p paths && uv run extract_paths.py puzzle.svg paths/puzzle.scad)
+uv run python parity/compare.py   # needs openscad (manifold backend)
+uv run pytest
+uv run python tests/drawer_matrix.py   # IKEA drawer robustness matrix, needs Bambu Studio
+```
+
+`compare.py` renders upstream with OpenSCAD and checks each segment's bounding box (0.01 mm) and XOR volume, plus the whole-plate XOR, against an exact OFF reference.
+
+Covered by the port: plate and bed size, fillers, alignment, edge adjust, corner radius, cell overrides, chamfers, solid base, top slice, every segmentation option, upstream's stacked print, and the hollow and no-lip modes.
+
+Not covered: magnets, click latch, puzzle connectors, numbering, screws, openGrid and plate walls. Enabling any of them raises `NotImplementedError`.
+
+## Status
+
+Every check is automated and slices cleanly in the Bambu Studio CLI. Nothing has been printed yet. The 2-layer separators and reduced flush volumes in the "aggressive" preset are untested.
+
+## License
+
+MIT; see [LICENSE](LICENSE). This is derived from GridFlock (MIT / CC-BY 4.0) and gridfinity-rebuilt-openscad (MIT).

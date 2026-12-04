@@ -1,0 +1,10 @@
+lat            checks PASS slice PASS PLA 311.3 (model 275.0) PETG 69.8 (model 56.7) time 12.92 h  H [57.0] [plan 1s slice 36s]
+std_top3       checks PASS slice PASS PLA 649.4 (model 607.6) PETG 66.1 (model 53.1) time 26.32 h  H [85.8] [plan 1s slice 48s]
+std_evs_off    checks PASS slice PASS PLA 675.2 (model 633.4) PETG 66.1 (model 53.1) time 27.86 h  H [85.8] [plan 0s slice 48s]
+std_lean       checks PASS slice PASS PLA 543.4 (model 501.6) PETG 66.1 (model 53.1) time 22.73 h  H [85.8] [plan 0s slice 45s]
+std_lean_evs   checks PASS slice PASS PLA 526.3 (model 484.6) PETG 66.1 (model 53.1) time 23.23 h  H [85.8] [plan 0s slice 37s]
+std_wall1      checks PASS slice PASS PLA 583.2 (model 541.5) PETG 63.1 (model 50.0) time 26.53 h  H [85.8] [plan 0s slice 44s]
+std_tower18: ERROR KeyError: 'n_wrong'
+std_notower    checks PASS slice PASS PLA 666.9 (model 651.9) PETG 58.0 (model 53.1) time 25.95 h  H [85.8] [plan 0s slice 47s]
+std_sep2       checks PASS slice PASS PLA 694.2 (model 652.5) PETG 45.8 (model 35.4) time 27.25 h  H [82.4] [plan 0s slice 43s]
+std_margin02   checks PASS slice PASS PLA 689.2 (model 647.4) PETG 57.1 (model 44.1) time 27.4 h  H [85.8] [plan 0s slice 33s]

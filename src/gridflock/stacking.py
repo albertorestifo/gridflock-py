@@ -1,0 +1,1397 @@
+"""Two-material stacked print (docs/stacking-design.md): PLA plates, PETG separators, one nozzle + AMS.
+
+    sp = StackParams(sets=6)
+    result = plan_stacks(params, sp)        # -> StackPlan (stacks -> levels, tower, estimates)
+
+Everything is in bed coordinates (mm, bed origin at the front-left corner, z = 0 on the bed); every
+stack is centred on the bed. Plates are the unmodified build_segment() bodies (with the tip slice
+that puts their height on the layer grid), moved only by rigid motions: a 180 degree flip about Y
+and a z rotation, never a mirror.
+
+Separators are derived from mesh face normals (spec section 2):
+    D_if  down-facing faces of the upper plate on its bottom plane     (needs support)
+    T     up-facing faces of the lower plate on its top plane           (offers support)
+    F     offset(D_if, margin) widened over unsupported spans, clipped to the plate outlines,
+          minus the prime-tower keep-out, extruded over exactly the separator layers.
+"""
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from dataclasses import dataclass, field, fields, replace
+from functools import lru_cache
+
+import manifold3d as mf
+import numpy as np
+
+from . import constants as C
+from . import lightweight
+from .geometry import build_segment, cell_center, cell_style
+from .params import Params, check_supported
+from .planning import SegmentDescriptor, plan, plan_layout
+
+EPS = 1e-6
+_CIRC = 24  # circular segments for 2D round offsets
+
+
+# ============================================================================ parameters
+@dataclass(frozen=True)
+class StackParams:
+    """Stacking knobs (spec section 8, with the user's overrides: 3 separator layers)."""
+    layer_height: float = 0.2
+    first_layer_height: float = 0.2
+    group: str = "by_size"              # "by_size": one stack (or more, see caps) per segment size; "all"
+    sets: int = 1                       # copies of the whole plate (drawers)
+    max_plates_per_stack: int = 0       # 0 = only limited by max_height
+    first_plate_upright: bool = False   # escape hatch: bed plate upright (ribs on the bed)
+    tip_slice: float | None = None      # None = auto (smallest s >= min_edge_land putting H on the grid)
+    min_edge_land: float = 0.4
+    separator_material: str = "petg"    # "petg" | "support_pla" (informational; filament 2)
+    separator_layers: int = 3           # Bambu PLA/PETG mutual-support wiki: 3 interface layers
+    separator_layers_bridge: int = 3    # used where the separator bridges an open span
+    separator_margin: float = 0.4
+    overhang_angle: float = 47.0        # from vertical; threshold n.z < -sin(angle)
+    max_bridge: float = 6.0
+    max_cantilever: float = 2.0
+    prop_clearance: float = 0.6
+    prop_min_width: float = 3.0
+    reserve_tower_cell: bool = True
+    tower_cell: tuple | None = None     # (ix, iy): column/row among the stack's common full cells
+    tower_near: str = "rear_left"       # rear_left | rear_right | front_left | front_right | center
+    tower_clearance: float = 1.5
+    tower_width: float = 26.0           # Bambu prime_tower_width (global for the project)
+    tower_depth: float | None = None    # slicer-computed; None = assume square (verify by slicing)
+    tower_brim: float = 1.0
+    tower_outside_margin: float = 5.0   # tower outside the stack: min distance to the stack and bed edge
+    stack_spacing: float = 5.0          # min gap between stacks sharing a build plate
+    optimize_segments: bool = True      # segment_strategy="max": search the split for fewest build plates
+    max_stack_aspect: float = 3.0       # stack height / smallest footprint side; taller stacks are split
+                                        # into side-by-side siblings when that costs no build plate (0 = off)
+    plate_print_profile: str = "lean"   # "lean": per-part plate settings verified in
+                                        # docs/material-analysis.md (0 % sparse infill, 3 top layers,
+                                        # no ensure-vertical-shell); "slicer": process defaults
+    flush_pla_to_petg: float = 230.0    # mm^3 flushed when switching plates -> separators (Bambu rule)
+    flush_petg_to_pla: float = 700.0    # mm^3 flushed when switching separators -> plates (Bambu rule)
+    bed_size: tuple = (256.0, 256.0)
+    bed_margin: float = 0.25
+    max_height: float = 256.0
+    min_bed_contact: float = 1000.0     # mm^2 of first-layer contact (warning only)
+    density_pla: float = 1.24
+    density_petg: float = 1.27
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "StackParams":
+        d = dict(d or {})
+        names = {f.name for f in fields(cls)}
+        unknown = sorted(set(d) - names)
+        if unknown:
+            raise KeyError(f"unknown stacking parameter(s): {', '.join(unknown)}")
+        return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in d.items()})
+
+    def to_dict(self) -> dict:
+        return {f.name: getattr(self, f.name) for f in fields(self)}
+
+    @property
+    def down_threshold(self) -> float:
+        return -math.sin(math.radians(self.overhang_angle))
+
+
+# ============================================================================ results
+@dataclass
+class PlacedPlate:
+    desc: SegmentDescriptor
+    set_index: int
+    congruence_class: int
+    flipped: bool
+    rot: int                    # z rotation (degrees) applied after the flip
+    matrix: np.ndarray          # 4x4 segment-local -> bed
+    manifold: mf.Manifold
+    z0: float
+    z1: float
+    z0_layers: int
+    z1_layers: int
+
+    @property
+    def name(self) -> str:
+        return f"seg{self.desc.segi[0]}-{self.desc.segi[1]}_set{self.set_index + 1}"
+
+
+@dataclass
+class Level:
+    index: int
+    plate: PlacedPlate
+    separator: mf.Manifold | None = None        # separator under this plate (None for the bed plate)
+    separator_footprint: mf.CrossSection | None = None
+    separator_layers: int = 0
+    sep_z0: float = 0.0
+    sep_z1: float = 0.0
+    props_pla: mf.Manifold | None = None        # props supporting this plate, PLA bands
+    props_petg: mf.Manifold | None = None       # props supporting this plate, PETG bands
+    info: dict = field(default_factory=dict)    # per-interface numbers (areas, warnings)
+
+
+@dataclass
+class Tower:
+    inside: bool                 # in a free cell column of the stack (else beside the stack)
+    centre: tuple                # bed xy
+    corner: tuple                # bed xy of the tower's left-front corner (Bambu wipe_tower_x/y)
+    width: float
+    depth: float
+    brim: float
+    keepout: mf.CrossSection     # reserved column, bed to top
+    keepout_square: float        # side of the free square around the centre (inside) / reserved size
+    max_tower_size: float        # largest tower incl. brim that fits with the clearance
+    cell_index: tuple | None = None
+    host: str | None = None      # name of the stack whose cell column holds the tower (inside only)
+
+
+@dataclass
+class Stack:
+    name: str
+    levels: list
+    tower: Tower | None
+    lattice_step: tuple
+    warnings: list = field(default_factory=list)
+    height: float = 0.0
+    swaps: int = 0
+    volumes: dict = field(default_factory=dict)
+    grams: dict = field(default_factory=dict)
+    build_plate: int = 0                     # index of the Bambu build plate holding this stack
+    stack_rotation: int = 0                  # whole-stack z rotation on the build plate (0 / 90)
+    position: tuple = (0.0, 0.0)             # bed xy of the stack's bbox centre
+
+    @property
+    def n(self) -> int:
+        return len(self.levels)
+
+    def part(self, kind: str) -> mf.Manifold | None:
+        """Combined body of one part kind: 'plates', 'separator' (incl. PETG prop bands), 'props'."""
+        bodies = []
+        for lv in self.levels:
+            if kind == "plates":
+                bodies.append(lv.plate.manifold)
+            elif kind == "separator":
+                bodies += [m for m in (lv.separator, lv.props_petg) if m is not None and not m.is_empty()]
+            elif kind == "props":
+                if lv.props_pla is not None and not lv.props_pla.is_empty():
+                    bodies.append(lv.props_pla)
+        if not bodies:
+            return None
+        return mf.Manifold.batch_boolean(bodies, mf.OpType.Add)
+
+
+@dataclass
+class BuildPlate:
+    """One Bambu build plate: one or more stacks on a shared layer grid and one prime tower.
+
+    tower is the build plate's single tower (also set on its host stack's ``tower``)."""
+    index: int
+    stacks: list
+    tower: Tower | None
+    tower_host: int | None           # index into ``stacks`` of the stack holding the tower, None = beside
+    separator_layers: int
+    height: float = 0.0
+    swaps: int = 0                   # from the union of all stacks' layers
+    warnings: list = field(default_factory=list)
+
+
+@dataclass
+class StackPlan:
+    params: Params               # gridflock params (as given)
+    build_params: Params         # params the plates were built with (tip slice applied)
+    stack_params: StackParams
+    tip_slice: float
+    plate_height: float
+    plate_layers: int
+    stacks: list
+    warnings: list = field(default_factory=list)
+    build_plates: list = field(default_factory=list)
+    segmentation: dict = field(default_factory=dict)   # strategy and the plan_x / plan_y used
+    search: list = field(default_factory=list)         # segmentation candidates (scored), when searched
+
+    def summary(self) -> dict:
+        out = {"tip_slice": self.tip_slice, "plate_height": self.plate_height, "plate_layers": self.plate_layers,
+               "warnings": list(self.warnings), "stacks": [], "build_plates": [],
+               "segmentation": dict(self.segmentation),
+               "segmentation_search": [{k: v for k, v in c.items() if k != "packing"} | {"packing": c["packing"]}
+                                       for c in self.search]}
+        for bpl in self.build_plates:
+            t = bpl.tower
+            out["build_plates"].append({
+                "index": bpl.index, "height": round(bpl.height, 4), "swaps": bpl.swaps,
+                "separator_layers": bpl.separator_layers,
+                "stacks": [{"name": st.name, "position": [round(v, 3) for v in st.position],
+                            "rotation": st.stack_rotation, "plates": st.n, "height": round(st.height, 4)}
+                           for st in bpl.stacks],
+                "tower": None if t is None else {
+                    "inside_cell": t.inside, "host_stack": t.host, "cell_index": t.cell_index,
+                    "centre": [round(v, 3) for v in t.centre], "corner": [round(v, 3) for v in t.corner],
+                    "width": t.width, "depth": t.depth, "brim": t.brim},
+                "warnings": list(bpl.warnings),
+            })
+        for st in self.stacks:
+            t = st.tower
+            out["stacks"].append({
+                "name": st.name, "plates": st.n, "height": round(st.height, 4), "swaps": st.swaps,
+                "build_plate": st.build_plate, "position": [round(v, 3) for v in st.position],
+                "aspect": round(st.height / max(min(st.levels[0].plate.desc.size), 1e-9), 3),
+                "stack_rotation": st.stack_rotation,
+                "segment_size": [round(v, 3) for v in st.levels[0].plate.desc.size],
+                "segments": [lv.plate.name for lv in st.levels],
+                "rotations": [lv.plate.rot for lv in st.levels],
+                "separator_layers": [lv.separator_layers for lv in st.levels[1:]],
+                "grams": {k: round(v, 2) for k, v in st.grams.items()},
+                "volumes_mm3": {k: round(v, 1) for k, v in st.volumes.items()},
+                "tower": None if t is None else {
+                    "inside_cell": t.inside, "cell_index": t.cell_index,
+                    "centre": [round(v, 3) for v in t.centre], "corner": [round(v, 3) for v in t.corner],
+                    "width": t.width, "depth": t.depth, "brim": t.brim,
+                    "free_square": round(t.keepout_square, 3), "max_tower_incl_brim": round(t.max_tower_size, 3)},
+                "warnings": list(st.warnings),
+            })
+        return out
+
+
+# ============================================================================ small 2D / mesh helpers
+def _empty2d() -> mf.CrossSection:
+    return mf.CrossSection()
+
+
+def area(cs: mf.CrossSection | None) -> float:
+    return 0.0 if cs is None else float(cs.area())
+
+
+def union2d(items) -> mf.CrossSection:
+    items = [c for c in items if c is not None and not c.is_empty()]
+    if not items:
+        return _empty2d()
+    if len(items) == 1:
+        return items[0]
+    return mf.CrossSection.batch_boolean(items, mf.OpType.Add)
+
+
+def offset(cs: mf.CrossSection, d: float) -> mf.CrossSection:
+    if cs.is_empty() or d == 0:
+        return cs
+    return cs.offset(d, mf.JoinType.Round, 2.0, _CIRC)
+
+
+def opening(cs, r):
+    return offset(offset(cs, -r), r)
+
+
+def closing(cs, r):
+    return offset(offset(cs, r), -r)
+
+
+def mat2d(m4: np.ndarray) -> np.ndarray:
+    return np.array([[m4[0, 0], m4[0, 1], m4[0, 3]], [m4[1, 0], m4[1, 1], m4[1, 3]]], dtype=float)
+
+
+def mesh_arrays(m: mf.Manifold):
+    mesh = m.to_mesh64()  # double precision: float32 would put z = 33.6 off the layer grid by 2e-6
+    return np.asarray(mesh.vert_properties, dtype=float)[:, :3], np.asarray(mesh.tri_verts, dtype=np.int64)
+
+
+def face_regions(m: mf.Manifold, down_threshold: float, plane_tol: float = 0.01):
+    """Classify faces by normal. Returns dict with 2D CrossSections (bed xy) and areas:
+
+    down_bottom  faces with n.z < down_threshold on the body's min-z plane   (D_if, or bed contact)
+    down_inner   area of such faces above that plane                         (D_int)
+    up_top       faces with n.z > 0.99 on the max-z plane                     (T)
+    """
+    v, f = mesh_arrays(m)
+    if len(f) == 0:
+        e = _empty2d()
+        return {"down_bottom": e, "down_inner_area": 0.0, "down_inner": e, "up_top": e, "zmin": 0.0, "zmax": 0.0}
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    n = np.cross(b - a, c - a)
+    ln = np.linalg.norm(n, axis=1)
+    ok = ln > 1e-12
+    nz = np.zeros(len(f))
+    nz[ok] = n[ok, 2] / ln[ok]
+    zmin, zmax = float(v[:, 2].min()), float(v[:, 2].max())
+    tz = np.stack([a[:, 2], b[:, 2], c[:, 2]], axis=1)
+    on_min = np.all(np.abs(tz - zmin) <= plane_tol, axis=1)
+    on_max = np.all(np.abs(tz - zmax) <= plane_tol, axis=1)
+    down = ok & (nz < down_threshold)
+    up = ok & (nz > 0.99)
+
+    def to_cs(mask, flip):
+        idx = np.nonzero(mask)[0]
+        if len(idx) == 0:
+            return _empty2d()
+        tri = np.stack([a[idx, :2], b[idx, :2], c[idx, :2]], axis=1)
+        if flip:  # down-facing triangles are clockwise seen from above
+            tri = tri[:, ::-1, :]
+        cs = mf.CrossSection([t for t in tri], mf.FillRule.Positive)
+        # merge coplanar-triangle seams (closing by a tiny offset)
+        return cs.offset(1e-4, mf.JoinType.Miter, 2.0).offset(-1e-4, mf.JoinType.Miter, 2.0)
+
+    proj_area = 0.5 * np.abs(n[:, 2])
+    inner = down & ~on_min
+    return {
+        "down_bottom": to_cs(down & on_min, True),
+        "down_inner": to_cs(inner, True),
+        "down_inner_area": float(proj_area[inner].sum()),
+        "up_top": to_cs(up & on_max, False),
+        "zmin": zmin, "zmax": zmax,
+    }
+
+
+def horizontal_faces(m: mf.Manifold) -> dict:
+    """{z: projected area} of the horizontal faces (|n.z| > 0.99) of a body."""
+    v, f = mesh_arrays(m)
+    if len(f) == 0:
+        return {}
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    n = np.cross(b - a, c - a)
+    ln = np.linalg.norm(n, axis=1)
+    hz = (ln > 1e-12) & (np.abs(n[:, 2]) > 0.99 * np.maximum(ln, 1e-300))
+    out: dict = {}
+    for z, ar in zip(np.round((a[hz, 2] + b[hz, 2] + c[hz, 2]) / 3, 9), 0.5 * np.abs(n[hz, 2])):
+        out[float(z)] = out.get(float(z), 0.0) + float(ar)
+    return out
+
+
+def horizontal_face_zs(m: mf.Manifold) -> np.ndarray:
+    return np.array(sorted(horizontal_faces(m)))
+
+
+# ============================================================================ transforms
+def m_flip_y() -> np.ndarray:
+    """Rotation by 180 degrees about Y (x -> -x, z -> -z): a proper rotation, not a mirror."""
+    return np.diag([-1.0, 1.0, -1.0, 1.0])
+
+
+def m_rot_z(deg: int) -> np.ndarray:
+    c, s = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}[deg % 360]
+    m = np.eye(4)
+    m[0, 0], m[0, 1], m[1, 0], m[1, 1] = c, -s, s, c
+    return m
+
+
+def m_translate(x, y, z) -> np.ndarray:
+    m = np.eye(4)
+    m[:3, 3] = (x, y, z)
+    return m
+
+
+def apply_m(man: mf.Manifold, m4: np.ndarray) -> mf.Manifold:
+    return man.transform(m4[:3, :4])
+
+
+def apply_m2(cs: mf.CrossSection, m4: np.ndarray) -> mf.CrossSection:
+    return cs.transform(mat2d(m4))
+
+
+# ============================================================================ tip slice
+def auto_tip_slice(base_height: float, p: Params, sp: StackParams) -> tuple[float, list]:
+    """Smallest s >= 0 with (base_height - s) on the layer grid and a tip cut of at least
+    min_edge_land in total: a profile already cut lower (top_slice / plate_top / lattice) needs
+    no further slice, so plate_top is the as-printed height. Hollow also needs
+    hollow_wall - s >= 2 layers (else the largest s satisfying that, with a warning)."""
+    lh = sp.layer_height
+    warns = []
+    already_cut = max(0.0, C.PROFILE_HEIGHT_RAW + p.extra_height - base_height)
+    frac = math.fmod(base_height, lh)
+    if abs(frac - lh) < 1e-9:
+        frac = 0.0
+    cands = [round(frac + k * lh, 9) for k in range(0, int(2.0 / lh) + 2)]
+    cands = [s for s in cands if s < base_height - 1.0]
+
+    def hollow_ok(s):
+        return (not p.hollow) or (p.hollow_wall - s >= 2 * lh - 1e-9)
+
+    for s in cands:
+        if s + already_cut >= sp.min_edge_land - 1e-9 and hollow_ok(s):
+            return s, warns
+    ok = [s for s in cands if hollow_ok(s) and s > 1e-9]
+    if not ok:
+        raise ValueError("no tip slice satisfies the layer grid and the hollow roof constraint")
+    s = max(ok)
+    warns.append(f"tip_slice {s:.3f} < min_edge_land {sp.min_edge_land} (hollow roof constraint "
+                 f"hollow_wall - s >= 2 layers wins); edge land is only {s:.3f} mm")
+    return s, warns
+
+
+# ============================================================================ plate bodies
+_BODY_CACHE: dict = {}
+_BODY_CACHE_MAX = 256
+
+
+def plate_body(desc: SegmentDescriptor, bp: Params, layer_height: float) -> mf.Manifold:
+    """The plate as stacked: build_segment(desc, bp) (segment-local frame, upright), cached.
+
+    Hollow plates additionally get a 2-layer solid cap at the profile tip (the land the plate
+    rests on when flipped): upstream's hollow core reaches the tip at the 4-way grid
+    intersections, which would leave holes in the land right above the separator. The cap fills
+    only the hollow core within 2 layers of the tip (the outer surface is unchanged)."""
+    key = (desc.key, bp, round(layer_height, 9))
+    m = _BODY_CACHE.get(key)
+    if m is not None:
+        return m
+    m = build_segment(desc, bp)
+    if bp.hollow:
+        solid = build_segment(desc, bp.replace(hollow=False, remove_bottom_lip=True, hollow_bottom_skin=0))
+        bb = m.bounding_box()
+        cap_h = 2 * layer_height
+        slab = mf.Manifold.cube((bb[3] - bb[0] + 2, bb[4] - bb[1] + 2, cap_h)).translate(
+            (bb[0] - 1, bb[1] - 1, bb[5] - cap_h))
+        m = mf.Manifold.batch_boolean([m, solid ^ slab], mf.OpType.Add)
+    if len(_BODY_CACHE) >= _BODY_CACHE_MAX:
+        _BODY_CACHE.pop(next(iter(_BODY_CACHE)))
+    _BODY_CACHE[key] = m
+    return m
+
+
+# ============================================================================ local (segment) data
+@dataclass
+class _Local:
+    """Per unique segment: its body in the stacking orientation, origin = segment-local xy, zmin = 0."""
+    desc: SegmentDescriptor
+    flipped: bool
+    base: np.ndarray            # 4x4: segment-local -> this local frame (flip + z shift)
+    body: mf.Manifold
+    volume: float
+    unstacked_volume: float
+    proj: mf.CrossSection
+    d_if: mf.CrossSection       # down faces on the bottom plane (bed contact for the bed plate)
+    d_int_area: float
+    top: mf.CrossSection        # up faces on the top plane (T)
+    block: tuple                # cell block (xmin, ymin, xmax, ymax), local frame
+    full_cells: list            # full 1x1 normal cell centres, local frame
+    height: float
+
+
+def _local(desc: SegmentDescriptor, bp: Params, flipped: bool, sp: StackParams) -> _Local:
+    seg = plate_body(desc, bp, sp.layer_height)
+    unstacked = seg.volume()
+    bb = seg.bounding_box()
+    base = m_flip_y() if flipped else np.eye(4)
+    zmin = -bb[5] if flipped else bb[2]
+    base = m_translate(0, 0, -zmin) @ base
+    body = apply_m(seg, base)
+    reg = face_regions(body, sp.down_threshold)
+    sx, sy = desc.size
+    pad = desc.padding
+    corners = np.array([[-sx / 2 + pad[C.WEST], -sy / 2 + pad[C.SOUTH], 0, 1],
+                        [sx / 2 - pad[C.EAST], sy / 2 - pad[C.NORTH], 0, 1]]).T
+    cc = base @ corners
+    block = (min(cc[0]), min(cc[1]), max(cc[0]), max(cc[1]))
+    cells = []
+    for ix in range(len(desc.trace[0])):
+        for iy in range(len(desc.trace[1])):
+            if desc.trace[0][ix] != 1 or desc.trace[1][iy] != 1:
+                continue
+            if cell_style(bp, (ix, iy), desc.global_cell_index, desc.global_cell_count) != C.CELL_STYLE_NORMAL:
+                continue
+            x, y = cell_center(desc.size, desc.trace, desc.padding, (ix, iy))
+            q = base @ np.array([x, y, 0, 1.0])
+            cells.append((float(q[0]), float(q[1])))
+    return _Local(desc=desc, flipped=flipped, base=base, body=body, volume=body.volume(), unstacked_volume=unstacked,
+                  proj=body.project(), d_if=reg["down_bottom"], d_int_area=reg["down_inner_area"], top=reg["up_top"],
+                  block=block, full_cells=cells, height=reg["zmax"] - reg["zmin"])
+
+
+def _congruent(a: _Local, b: _Local, rots) -> int | None:
+    """Rotation (deg) mapping a onto b exactly (bbox-centred), or None."""
+    va = a.body.volume()
+    if abs(va - b.body.volume()) > 1e-6 * max(va, 1):
+        return None
+    bb_b = b.body.bounding_box()
+    cb = ((bb_b[0] + bb_b[3]) / 2, (bb_b[1] + bb_b[4]) / 2)
+    for r in rots:
+        m = apply_m(a.body, m_rot_z(r))
+        bb = m.bounding_box()
+        if abs((bb[3] - bb[0]) - (bb_b[3] - bb_b[0])) > 1e-6 or abs((bb[4] - bb[1]) - (bb_b[4] - bb_b[1])) > 1e-6:
+            continue
+        dx, dy = cb[0] - (bb[0] + bb[3]) / 2, cb[1] - (bb[1] + bb[4]) / 2
+        # cheap 2D rejection first: the footprints of congruent plates coincide (mirror images,
+        # e.g. a rounded SW vs NW corner, differ here)
+        pa = a.proj.rotate(float(r)).translate((dx, dy)) if r else a.proj.translate((dx, dy))
+        if area(pa ^ b.proj) < area(b.proj) - 1e-6 * max(area(b.proj), 1):
+            continue
+        m = m.translate((dx, dy, 0))
+        x = (m ^ b.body).volume()
+        if abs(x - va) <= 1e-6 * max(va, 1):
+            return r
+    return None
+
+
+# ============================================================================ planning
+def _allowed_rots(local: _Local, ref_dims: tuple) -> list:
+    """0/180 always; 90/270 when the cell block is square or the plate only matches the one below
+    turned by 90 degrees (same size, swapped axes)."""
+    bb = local.body.bounding_box()
+    dx, dy = bb[3] - bb[0], bb[4] - bb[1]
+    bw, bh = local.block[2] - local.block[0], local.block[3] - local.block[1]
+    if abs(bw - bh) < 1e-6:
+        return [0, 180, 90, 270]
+    same = abs(dx - ref_dims[0]) < 1e-6 and abs(dy - ref_dims[1]) < 1e-6
+    swapped = abs(dx - ref_dims[1]) < 1e-6 and abs(dy - ref_dims[0]) < 1e-6
+    if swapped and not same:
+        return [90, 270]
+    return [0, 180]
+
+
+def _block_after(local: _Local, rot: int):
+    m = m_rot_z(rot)
+    x0, y0, x1, y1 = local.block
+    pts = m @ np.array([[x0, y0, 0, 1], [x1, y1, 0, 1]], dtype=float).T
+    return (min(pts[0]), min(pts[1]), max(pts[0]), max(pts[1]))
+
+
+def _tip_and_build_params(p: Params, sp: StackParams, descs) -> tuple:
+    p0 = p.replace(stacked_print=False)
+    # every segment spans the same z range: measure the smallest one
+    d0 = min(descs, key=lambda d: d.size[0] * d.size[1])
+    bb0 = build_segment(d0, p0).bounding_box()
+    base_h = bb0[5] - bb0[2]
+    warns = []
+    if sp.tip_slice is None:
+        s, warns = auto_tip_slice(base_h, p0, sp)
+    else:
+        s = float(sp.tip_slice)
+    bp = p0.replace(stacked_print=True, stacked_print_slice=s)
+    bb1 = build_segment(d0, bp).bounding_box()
+    h = bb1[5] - bb1[2]
+    if abs(h - (base_h - s)) > 1e-6:
+        raise ValueError(f"tip slice {s} did not change the plate height as expected ({base_h} -> {h}); "
+                         "a geometry option overrides stacked_print_slice")
+    layers = h / sp.layer_height
+    if abs(layers - round(layers)) > 1e-6:
+        warns.append(f"plate height {h:.4f} is not a multiple of the layer height {sp.layer_height}; "
+                     "the separator above each plate absorbs the remainder")
+    return s, bp, h, warns
+
+
+def plan_stacks(params, sp: StackParams | dict | None = None) -> StackPlan:
+    """Plan every stack and pack the stacks onto as few build plates as possible.
+
+    segment_strategy="max" without an explicit segment_plan_x/y: the segmentation is searched
+    (planning.axis_split_options per axis) and the candidate with the fewest build plates wins,
+    then the fewest stacks / segments, then the lowest max stack height / fewest swaps.
+    """
+    p = params if isinstance(params, Params) else Params.from_dict(params)
+    sp = sp if isinstance(sp, StackParams) else StackParams.from_dict(sp)
+    check_supported(p)
+    if sp.sets < 1:
+        raise ValueError("sets must be >= 1")
+    lh = sp.layer_height
+    p_plan = p.replace(stacked_print=False)
+    if p.segment_strategy == "max":
+        # segments must fit what the packer allows: the stacking bed minus bed_margin on each side
+        p_plan = p_plan.replace(bed_size=tuple(sp.bed_size),
+                                segment_bed_margin=max(p.segment_bed_margin, 2 * sp.bed_margin))
+    try:
+        descs = plan(p_plan)
+    except ValueError as e:
+        raise ValueError(f"no segmentation fits the {sp.bed_size[0]:g} x {sp.bed_size[1]:g} mm bed "
+                         f"(bed_margin {sp.bed_margin:g}): {e}") from e
+    # lightweight hook: hollow plates get a closed bottom skin (flipped, it becomes the top the
+    # next separator rests on); a no-op for every other style
+    s, bp, H, warns = _tip_and_build_params(lightweight.for_stacking(p), sp, descs)
+    H_layers = int(math.ceil(H / lh - 1e-6))
+    cap = _height_cap(sp, H_layers)
+
+    search = []
+    chosen = None
+    if (p.segment_strategy == "max" and sp.optimize_segments and not p.segment_plan_x and not p.segment_plan_y):
+        search = search_segmentation(p_plan, sp, H_layers, cap)
+        chosen = next(c for c in search if c["chosen"])
+        p_plan = p_plan.replace(segment_plan_x=tuple(chosen["plan_x"]), segment_plan_y=tuple(chosen["plan_y"]))
+        descs = plan(p_plan)
+        bp = bp.replace(segment_plan_x=p_plan.segment_plan_x, segment_plan_y=p_plan.segment_plan_y)
+    lay = plan_layout(p_plan)
+
+    # unique local bodies (both orientations used: flipped always, upright for the bed plate on request)
+    cache: dict = {}
+
+    def local(d, flipped):
+        k = (d.key, flipped)
+        if k not in cache:
+            cache[k] = _local(d, bp, flipped, sp)
+        return cache[k]
+
+    # ---- congruence classes (rigid motion only)
+    classes: list = []
+    cls_of: dict = {}
+    for d in descs:
+        L = local(d, True)
+        bb = L.body.bounding_box()
+        dims = (bb[3] - bb[0], bb[4] - bb[1])
+        rots = [0, 180] + ([90, 270] if abs(dims[0] - dims[1]) < 1e-6 else [])
+        for ci, rep in enumerate(classes):
+            if _congruent(L, rep, rots) is not None:
+                cls_of[d.key] = ci
+                break
+        else:
+            cls_of[d.key] = len(classes)
+            classes.append(L)
+
+    # ---- grouping into stacks
+    preps = []
+    chunks, _r, _b, violations = chunk_and_pack(descs, sp, cap, H_layers)
+    for v in violations:
+        warns.append(f"stack of {v['plates']} x {v['size'][0]:g}x{v['size'][1]:g} mm is {v['height']:g} mm tall: "
+                     f"aspect {v['aspect']:.2f} > max_stack_aspect {sp.max_stack_aspect:g} (splitting it would "
+                     "need another build plate); PLA/PETG interfaces hold by friction only")
+    for key, chunk in chunks:
+        items = sorted(chunk, key=lambda it: (-round(local(it[0], True).proj.area(), 3), cls_of[it[0].key], it[1]))
+        name = f"stack{len(preps) + 1}" + ("" if key == "all" else f"_{items[0][0].size[0]:g}x{items[0][0].size[1]:g}")
+        preps.append(_prepare_stack(name, items, local, sp))
+
+    # ---- pack stacks onto build plates
+    rects = [(pr["dims"][0], pr["dims"][1], bool(pr["has_cell"]), pr["n"], _stack_height(pr["n"], H_layers, sp))
+             for pr in preps]
+    bins = pack_stacks(rects, sp)
+    stacks, plates = [], []
+    for bi, b in enumerate(bins):
+        members = []
+        for (idx, cx, cy, rot) in b["items"]:
+            members.append((preps[idx], cx, cy, rot))
+        bplate = _build_plate(bi, members, local, cls_of, bp, sp, H_layers)
+        plates.append(bplate)
+        stacks += bplate.stacks
+    return StackPlan(params=p, build_params=bp, stack_params=sp, tip_slice=s, plate_height=H,
+                     plate_layers=H_layers, stacks=stacks, warnings=warns, build_plates=plates,
+                     segmentation={"strategy": p.segment_strategy, "plan_x": list(lay.plan_x),
+                                   "plan_y": list(lay.plans_y[0]), "searched": bool(search)},
+                     search=search)
+
+
+def plan_custom_stack(pieces, params, sp: StackParams | dict | None = None, name: str = "custom") -> StackPlan:
+    """One stack of explicitly listed pieces, bottom to top, on one build plate.
+
+    pieces: [(SegmentDescriptor, count), ...] in stacking order (bottom first). Descriptors come
+    from plan(params) and may be modified (e.g. dataclasses.replace(desc, connector=...) to round
+    extra outline corners). Every piece is flipped, tip-sliced and lattice-aligned on the piece
+    below exactly as plan_stacks does (rotation / anchoring with the least unsupported land);
+    separators, props, prime tower and checks are the generic ones. sp.sets is ignored."""
+    p = params if isinstance(params, Params) else Params.from_dict(params)
+    sp = sp if isinstance(sp, StackParams) else StackParams.from_dict(sp)
+    check_supported(p)
+    lh = sp.layer_height
+    descs = []
+    for d, n in pieces:
+        if n < 1:
+            raise ValueError("piece counts must be >= 1")
+        if d not in descs:
+            descs.append(d)
+    s, bp, H, warns = _tip_and_build_params(lightweight.for_stacking(p.replace(stacked_print=False)), sp, descs)
+    H_layers = int(math.ceil(H / lh - 1e-6))
+    n_total = sum(n for _, n in pieces)
+    if n_total > _height_cap(sp, H_layers):
+        raise ValueError(f"{n_total} plates exceed max_height {sp.max_height:g} mm")
+    cache: dict = {}
+
+    def local(d, flipped):
+        k = (d.key, flipped)
+        if k not in cache:
+            cache[k] = _local(d, bp, flipped, sp)
+        return cache[k]
+
+    cls_of, classes = {}, []
+    for d in descs:
+        L = local(d, True)
+        for ci, rep in enumerate(classes):
+            if _congruent(L, rep, [0, 180]) is not None:
+                cls_of[d.key] = ci
+                break
+        else:
+            cls_of[d.key] = len(classes)
+            classes.append(L)
+    items = [(d, si) for d, n in pieces for si in range(n)]
+    pr = _prepare_stack(name, items, local, sp)
+    rect = (pr["dims"][0], pr["dims"][1], bool(pr["has_cell"]), pr["n"], _stack_height(pr["n"], H_layers, sp))
+    bins = pack_stacks([rect], sp)
+    (idx, cx, cy, rot), = bins[0]["items"]
+    bplate = _build_plate(0, [(pr, cx, cy, rot)], local, cls_of, bp, sp, H_layers)
+    aspect = stack_aspect(rect)
+    if sp.max_stack_aspect and aspect > sp.max_stack_aspect:
+        warns.append(f"custom stack aspect {aspect:.2f} > max_stack_aspect {sp.max_stack_aspect:g}")
+    return StackPlan(params=p, build_params=bp, stack_params=sp, tip_slice=s, plate_height=H,
+                     plate_layers=H_layers, stacks=list(bplate.stacks), warnings=warns, build_plates=[bplate],
+                     segmentation={"strategy": "custom", "pieces": [
+                         {"segi": list(d.segi), "size": [round(v, 3) for v in d.size],
+                          "connector": list(d.connector), "count": n} for d, n in pieces]})
+
+
+def _height_cap(sp: StackParams, H_layers: int) -> int:
+    lh = sp.layer_height
+    n = max(sp.separator_layers_bridge, sp.separator_layers)
+    n_height = int((sp.max_height + n * lh + 1e-9) // (H_layers * lh + n * lh))
+    cap = n_height if sp.max_plates_per_stack <= 0 else min(n_height, sp.max_plates_per_stack)
+    if cap < 1:
+        raise ValueError("a single plate does not fit max_height")
+    return cap
+
+
+def _stack_chunks(descs, sp: StackParams, cap: int):
+    """[(group key, [(desc, set_index), ...]), ...]: one stack per size (x sets), split by the cap."""
+    groups: dict = {}
+    for d in descs:
+        key = "all" if sp.group == "all" else tuple(sorted((round(d.size[0], 3), round(d.size[1], 3)), reverse=True))
+        groups.setdefault(key, []).append(d)
+    out = []
+    for key, gdescs in sorted(groups.items(), key=lambda kv: -max(d.size[0] * d.size[1] for d in kv[1])):
+        items = [(d, si) for d in gdescs for si in range(sp.sets)]
+        k = -(-len(items) // cap)
+        sizes = [len(items) // k + (1 if i < len(items) % k else 0) for i in range(k)]
+        pos = 0
+        for n in sizes:
+            out.append((key, items[pos:pos + n]))
+            pos += n
+    return out
+
+
+def _chunk_rects(chunks, sp, H_layers):
+    rects = []
+    for key, items in chunks:
+        w = max(it[0].size[0] for it in items)
+        h = max(it[0].size[1] for it in items)
+        rects.append((w, h, any(_has_full_cell(it[0]) for it in items), len(items),
+                      _stack_height(len(items), H_layers, sp)))
+    return rects
+
+
+def stack_aspect(rect) -> float:
+    """height / smallest footprint side of a (w, h, has_cell, n, height) stack rect."""
+    return rect[4] / max(min(rect[0], rect[1]), 1e-9)
+
+
+def _split_chunk(chunk, k):
+    key, items = chunk
+    n = len(items)
+    sizes = [n // k + (1 if i < n % k else 0) for i in range(k)]
+    out, pos = [], 0
+    for c in sizes:
+        if c:
+            out.append((key, items[pos:pos + c]))
+        pos += c
+    return out
+
+
+def chunk_and_pack(descs, sp: StackParams, cap: int, H_layers: int):
+    """Stacks (chunks of (desc, set)) for these segments and their packing onto build plates.
+
+    Stacks taller than max_stack_aspect x their smallest footprint side are split into k shorter
+    siblings (same segments, same layer grid) when that does not add a build plate; otherwise they
+    stay and are returned as aspect violations. Footprints are the segment bboxes (no geometry).
+    Returns (chunks, rects, bins, violations). Raises ValueError if a stack cannot be packed."""
+    chunks = _stack_chunks(descs, sp, cap)
+    rects = _chunk_rects(chunks, sp, H_layers)
+    bins = pack_stacks(rects, sp)
+    a_max = sp.max_stack_aspect
+    if a_max and a_max > 0:
+        def k_needed(ch):
+            n = len(ch[1])
+            r = _chunk_rects([ch], sp, H_layers)[0]
+            for k in range(2, n + 1):
+                m = -(-n // k)
+                if stack_aspect(r[:3] + (m, _stack_height(m, H_layers, sp))) <= a_max + 1e-9:
+                    return k
+            return n
+
+        def try_split(cur, which):
+            new = []
+            for i, ch in enumerate(cur):
+                new += _split_chunk(ch, k_needed(ch)) if i in which else [ch]
+            nr = _chunk_rects(new, sp, H_layers)
+            try:
+                nb = pack_stacks(nr, sp)
+            except ValueError:
+                return None
+            return new, nr, nb
+
+        bad = [i for i, r in enumerate(rects) if stack_aspect(r) > a_max + 1e-9]
+        if bad:
+            res = try_split(chunks, set(bad))
+            if res is not None and len(res[2]) <= len(bins):
+                chunks, rects, bins = res
+            else:   # one stack at a time, worst first
+                tried = set()
+                while True:
+                    cand = [i for i, r in enumerate(rects)
+                            if stack_aspect(r) > a_max + 1e-9 and id(chunks[i]) not in tried]
+                    if not cand:
+                        break
+                    i = max(cand, key=lambda i: stack_aspect(rects[i]))
+                    tried.add(id(chunks[i]))
+                    res = try_split(chunks, {i})
+                    if res is not None and len(res[2]) <= len(bins):
+                        chunks, rects, bins = res
+    violations = [{"size": [round(r[0], 3), round(r[1], 3)], "plates": r[3], "height": round(r[4], 3),
+                   "aspect": round(stack_aspect(r), 3)}
+                  for r in rects if a_max and a_max > 0 and stack_aspect(r) > a_max + 1e-9]
+    return chunks, rects, bins, violations
+
+
+def _stack_height(n: int, H_layers: int, sp: StackParams) -> float:
+    """Planned height of an n-plate stack (separators at the larger of the two layer counts)."""
+    nsep = max(sp.separator_layers, sp.separator_layers_bridge)
+    return round((n * H_layers + (n - 1) * nsep) * sp.layer_height, 9)
+
+
+def _has_full_cell(d: SegmentDescriptor) -> bool:
+    return any(t == 1 for t in d.trace[0]) and any(t == 1 for t in d.trace[1])
+
+
+# ============================================================================ segmentation search
+def search_segmentation(p: Params, sp: StackParams, H_layers: int, cap: int) -> list:
+    """Every candidate split (both axes), scored by packing its stacks onto build plates.
+
+    Score (lower is better): (build plates, aspect violations, -largest segment area, -(largest
+    x size + largest y size), segments, stacks, max stack height, swaps).
+    Stack footprints are the segment bboxes; heights N*H + (N-1)*n*lh. Cheap: no geometry.
+    """
+    from .planning import axis_split_options
+    from . import constants as _C
+    lay = plan_layout(p)
+    gt = lay.global_trace
+    pad = lay.plate_padding
+    DIMS = _C.BASEPLATE_DIMENSIONS
+    cm = max(_C.INTERSECTION_PUZZLE_MARGIN if p.connector_intersection_puzzle else 0,
+             p.edge_puzzle_dim_c[1] + p.edge_puzzle_dim[1] if p.connector_edge_puzzle else 0)
+    usable = ((p.bed_size[0] - cm - p.segment_bed_margin) / DIMS[0], (p.bed_size[1] - cm - p.segment_bed_margin) / DIMS[1])
+    xs = axis_split_options(list(gt[0]), usable[0], pad[_C.WEST] / DIMS[0], pad[_C.EAST] / DIMS[0])
+    ys = axis_split_options(list(gt[1]), usable[1], pad[_C.SOUTH] / DIMS[1], pad[_C.NORTH] / DIMS[1])
+    lh = sp.layer_height
+    n_sep = sp.separator_layers
+    cands = []
+    for px in xs:
+        for py in ys:
+            q = p.replace(segment_plan_x=tuple(px), segment_plan_y=tuple(py))
+            try:
+                descs = plan(q)
+            except ValueError:
+                continue
+            try:
+                chunks, rects, bins, violations = chunk_and_pack(descs, sp, cap, H_layers)
+            except ValueError:
+                continue   # a stack does not fit the bed: candidate scored out
+            heights = [r[3] * H_layers * lh + (r[3] - 1) * n_sep * lh for r in rects]
+            swaps = sum(2 * (max(rects[i][3] for (i, *_r) in b["items"]) - 1) for b in bins)
+            fits = all(r[0] <= sp.bed_size[0] - 2 * sp.bed_margin + 1e-9 or r[1] <= sp.bed_size[0] - 2 * sp.bed_margin + 1e-9
+                       for r in rects)
+            biggest = max(d.size[0] * d.size[1] for d in descs)
+            # user priorities: fewest build plates, then the biggest pieces that fit the bed
+            axes = max(d.size[0] for d in descs) + max(d.size[1] for d in descs)
+            score = (len(bins), len(violations), -round(biggest, 3), -round(axes, 3), len(descs), len(rects),
+                     round(max(heights), 4), swaps)
+            cands.append({
+                "plan_x": list(px), "plan_y": list(py), "segments": len(descs),
+                "segment_sizes": sorted({(round(d.size[0], 3), round(d.size[1], 3)) for d in descs}, reverse=True),
+                "stacks": [{"size": [round(r[0], 3), round(r[1], 3)], "plates": r[3]} for r in rects],
+                "build_plates": len(bins), "max_height": round(max(heights), 4), "swaps": swaps,
+                "max_aspect": round(max(stack_aspect(r) for r in rects), 3), "aspect_violations": len(violations),
+                "packing": [[{"stack": i, "centre": [round(cx, 3), round(cy, 3)], "rotation": rot}
+                             for (i, cx, cy, rot) in b["items"]] for b in bins],
+                "score": list(score), "valid": fits and all(len(b["items"]) for b in bins), "chosen": False,
+            })
+    cands.sort(key=lambda c: (not c["valid"], c["score"]))
+    if not cands or not any(c["valid"] for c in cands):
+        raise ValueError(f"no segmentation fits the {sp.bed_size[0]:g} x {sp.bed_size[1]:g} mm bed "
+                         f"(bed_margin {sp.bed_margin:g}, stack_spacing {sp.stack_spacing:g}); "
+                         "check plate_size / bed_size")
+    cands[0]["chosen"] = True
+    for i, c in enumerate(cands):
+        c["rank"] = i + 1
+    return cands
+
+
+# ============================================================================ build-plate packing
+# Bambu Studio enlarges the prime tower's depth (Y) with the print height for stability. Measured
+# on P2S / Bambu Studio 02.0x with this exporter (width 26, brim 1): depth 26 up to 143 mm, 29.6 mm
+# at 172 mm, 35.4 mm at 215 mm -> a minimum depth of 20 mm at 100 mm rising linearly to 40 mm at
+# 250 mm (Bambu's min-depth-per-height table); beyond the measured range the last slope is kept.
+_TOWER_MIN_DEPTH = ((0.0, 0.0), (5.0, 5.0), (100.0, 20.0), (250.0, 40.0), (350.0, 60.0))
+# free square of a cell column (r 1.15 corners, with lip): what the packer assumes before geometry
+CELL_FREE_SQUARE = 35.6
+
+
+def bambu_min_tower_depth(height: float) -> float:
+    pts = _TOWER_MIN_DEPTH
+    for (h0, d0), (h1, d1) in zip(pts, pts[1:]):
+        if height <= h1:
+            return d0 + (d1 - d0) * (height - h0) / (h1 - h0)
+    (h0, d0), (h1, d1) = pts[-2], pts[-1]
+    return d1 + (d1 - d0) * (height - h1) / (h1 - h0)
+
+
+def tower_size(sp: StackParams, height: float) -> tuple:
+    """(width, depth) of the prime tower body the slicer will print for a plate this tall."""
+    w = sp.tower_width
+    d = sp.tower_depth if sp.tower_depth is not None else w
+    return w, max(d, bambu_min_tower_depth(height))
+
+
+def _tower_box(sp: StackParams, height: float = 0.0):
+    w, d = tower_size(sp, height)
+    return w + 2 * sp.tower_brim, d + 2 * sp.tower_brim
+
+
+def tower_fits_cell(sp: StackParams, height: float, free_square: float = CELL_FREE_SQUARE) -> bool:
+    w, d = tower_size(sp, height)
+    return max(w, d) + 2 * sp.tower_brim + 2 * sp.tower_clearance <= free_square + 1e-9
+
+
+def pack_stacks(rects, sp: StackParams) -> list:
+    """First-fit-decreasing bottom-left packing of stack footprints onto build plates.
+
+    rects: [(w, h, has_full_cell, n_plates, height_mm)]. A stack may turn by 90 degrees. Stacks keep
+    stack_spacing between each other and bed_margin to the bed edge. A plate where no stack offers
+    a full cell column also needs free space for the prime tower (tower_outside_margin around it).
+    Returns [{"items": [(rect index, centre x, centre y, rotation)], "tower_box": (x0, y0, x1, y1)|None}].
+    The arrangement is centred on the bed.
+    """
+    W, D = sp.bed_size
+    m, gap = sp.bed_margin, sp.stack_spacing
+    tm = sp.tower_outside_margin
+
+    def bin_height(boxes):
+        return max((rects[b[0]][4] if len(rects[b[0]]) > 4 else 0.0) for b in boxes) if boxes else 0.0
+
+    def has_host(boxes):
+        # a stack with a full cell column can host the tower only while the slicer's tower
+        # (which deepens with the plate height) still fits a cell
+        return any(rects[b[0]][2] for b in boxes) and tower_fits_cell(sp, bin_height(boxes))
+    order = sorted(range(len(rects)), key=lambda i: (-(rects[i][0] * rects[i][1]), i))
+    bins = []   # each: {"boxes": [(i, x0, y0, x1, y1, rot)]}
+
+    def overlaps(a, b, g):
+        return not (a[2] + g <= b[0] + 1e-9 or b[2] + g <= a[0] + 1e-9 or a[3] + g <= b[1] + 1e-9 or b[3] + g <= a[1] + 1e-9)
+
+    def place(boxes, w, h, g, edge):
+        pts = {(edge, edge)}
+        for b in boxes:
+            pts |= {(b[2] + g, b[1]), (b[0], b[3] + g), (b[2] + g, edge), (edge, b[3] + g)}
+        for (x, y) in sorted(pts, key=lambda t: (t[1], t[0])):
+            r = (x, y, x + w, y + h)
+            if r[2] > W - edge + 1e-9 or r[3] > D - edge + 1e-9:
+                continue
+            if all(not overlaps(r, b, g) for b in boxes):
+                return r
+        return None
+
+    def tower_spot(boxes):
+        tw, td = _tower_box(sp, bin_height(boxes))
+        rs = [b[1:5] for b in boxes]
+        pts = {(tm, tm), (W - tm - tw, tm), (tm, D - tm - td), (W - tm - tw, D - tm - td)}
+        for b in rs:
+            pts |= {(b[2] + tm, b[1]), (b[0], b[3] + tm), (b[0] - tm - tw, b[1]), (b[0], b[1] - tm - td),
+                    (b[2] + tm, tm), (tm, b[3] + tm)}
+        for (x, y) in sorted(pts, key=lambda t: (t[1], t[0])):
+            r = (x, y, x + tw, y + td)
+            if r[0] < tm - 1e-9 or r[1] < tm - 1e-9 or r[2] > W - tm + 1e-9 or r[3] > D - tm + 1e-9:
+                continue
+            if all(not overlaps(r, b, tm) for b in rs):
+                return r
+        return None
+
+    def feasible(boxes):
+        if has_host(boxes):
+            return True
+        return tower_spot(boxes) is not None
+
+    for i in order:
+        w, h = rects[i][0], rects[i][1]
+        done = False
+        for b in bins + [{"boxes": []}]:
+            for rot, (ww, hh) in ((0, (w, h)), (90, (h, w))):
+                if rot == 90 and abs(w - h) < 1e-9:
+                    continue
+                r = place([x[1:5] for x in b["boxes"]], ww, hh, gap, m)
+                if r is None:
+                    continue
+                cand = b["boxes"] + [(i, *r, rot)]
+                if feasible(cand):
+                    if not b["boxes"]:
+                        bins.append(b)
+                    b["boxes"] = cand
+                    done = True
+                    break
+            if done:
+                break
+        if not done:
+            raise ValueError(f"stack footprint {w:.1f} x {h:.1f} does not fit the bed")
+
+    out = []
+    for b in bins:
+        boxes = b["boxes"]
+        host = has_host(boxes)
+        tb = None if host else tower_spot(boxes)
+        allb = [x[1:5] for x in boxes] + ([tb] if tb else [])
+        x0 = min(r[0] for r in allb); y0 = min(r[1] for r in allb)
+        x1 = max(r[2] for r in allb); y1 = max(r[3] for r in allb)
+        dx, dy = W / 2 - (x0 + x1) / 2, D / 2 - (y0 + y1) / 2
+        items = [(x[0], (x[1] + x[3]) / 2 + dx, (x[2] + x[4]) / 2 + dy, x[5]) for x in boxes]
+        out.append({"items": items, "tower_box": None if tb is None else (tb[0] + dx, tb[1] + dy, tb[2] + dx, tb[3] + dy)})
+    return out
+
+
+# ============================================================================ one stack
+def _prepare_stack(name, items, local, sp):
+    """xy placement of the plates of one stack in a stack-local frame centred on its bbox."""
+    placed = _place(items, local, None, sp)
+    projs = [apply_m2(L.proj, M) for (_, _, _, _, M, L) in placed]
+    x0, y0, x1, y1 = union2d(projs).bounds()
+    c = m_translate(-(x0 + x1) / 2, -(y0 + y1) / 2, 0)
+    placed = [(d, si, fl, rot, c @ M, L) for (d, si, fl, rot, M, L) in placed]
+    has_cell = any(L.full_cells for (*_, L) in placed)
+    return {"name": name, "placed": placed, "dims": (x1 - x0, y1 - y0), "has_cell": has_cell, "n": len(placed)}
+
+
+def _build_plate(bi, members, local, cls_of, bp, sp, H_layers) -> "BuildPlate":
+    """Place the stacks of one build plate, choose its single prime tower, build separators with
+    one shared separator layer count (all interfaces of all stacks on the same z)."""
+    lh = sp.layer_height
+    sts = []
+    for pr, cx, cy, rot in members:
+        G = m_translate(cx, cy, 0) @ m_rot_z(rot)
+        placed = [(d, si, fl, r, G @ M, L) for (d, si, fl, r, M, L) in pr["placed"]]
+        projs = [apply_m2(L.proj, M) for (_, _, _, _, M, L) in placed]
+        sts.append({"name": pr["name"], "placed": placed, "projs": projs, "rot": rot, "centre": (cx, cy),
+                    "D": [apply_m2(L.d_if, M) for (_, _, _, _, M, L) in placed],
+                    "T": [apply_m2(L.top, M) for (_, _, _, _, M, L) in placed], "warnings": []})
+    plate_warn = []
+    plate_h = max(_stack_height(len(s_["placed"]), H_layers, sp) for s_ in sts)
+    tower, host = _choose_tower(sts, sp, plate_warn, plate_h)
+    for k, s_ in enumerate(sts):
+        s_["keepout"] = tower.keepout if (tower is not None and tower.inside and host == k) else _empty2d()
+
+    # pass 1: footprints; one separator layer count for the whole build plate
+    n_plate = sp.separator_layers
+    for s_ in sts:
+        s_["feet"], s_["infos"] = [None], [{}]
+        D, T, projs = s_["D"], s_["T"], s_["projs"]
+        for i in range(1, len(s_["placed"])):
+            F, u_area = _interface_footprint(D[i], T[i - 1], projs[i], projs[i - 1], s_["keepout"], sp)
+            if u_area > 0:
+                n_plate = max(n_plate, sp.separator_layers_bridge)
+            R = D[i] - offset(T[i - 1], sp.max_cantilever)
+            over = F - T[i - 1]
+            beyond = area(over - offset(T[i - 1], 0.5))
+            s_["infos"].append({"D_if_area": area(D[i]), "T_area": area(T[i - 1]), "F_area": area(F),
+                                "unsupported_span_area": u_area, "overhang_area": area(over),
+                                "overhang_beyond_0.5_area": beyond, "needs_prop_area": area(R)})
+            if beyond > 1e-3 and area(R) < 1e-3:
+                if u_area > 0 and area(D[i] - offset(T[i - 1], 0.5)) > 10.0:
+                    s_["warnings"].append(f"interface {i}: separator bridges open spans of the lower plate "
+                                          f"({beyond:.1f} mm2 more than 0.5 mm from support)")
+                else:
+                    s_["warnings"].append(f"interface {i}: separator overhangs the lower plate by up to "
+                                          f"{sp.max_cantilever} mm over {beyond:.2f} mm2 (outline corner mismatch)")
+            s_["feet"].append(F)
+
+    stacks = []
+    for k, s_ in enumerate(sts):
+        levels = []
+        for i, (d, si, fl, rot, M, L) in enumerate(s_["placed"]):
+            z0l = i * (H_layers + n_plate)
+            z1l = z0l + H_layers
+            M3 = m_translate(0, 0, round(z0l * lh, 9)) @ M @ L.base
+            man = apply_m(plate_body(d, bp, lh), M3)
+            pp = PlacedPlate(desc=d, set_index=si, congruence_class=cls_of[d.key], flipped=fl, rot=rot, matrix=M3,
+                             manifold=man, z0=round(z0l * lh, 9), z1=round(z1l * lh, 9), z0_layers=z0l, z1_layers=z1l)
+            lv = Level(index=i, plate=pp, info=s_["infos"][i])
+            if i > 0:
+                lo = levels[i - 1].plate
+                F = s_["feet"][i]
+                lv.separator_footprint = F
+                lv.separator_layers = n_plate
+                lv.sep_z0, lv.sep_z1 = lo.z1, pp.z0
+                if not F.is_empty():
+                    lv.separator = mf.Manifold.extrude(F, pp.z0 - lo.z1).translate((0, 0, lo.z1))
+            levels.append(lv)
+        for i in range(1, len(levels)):
+            R = s_["D"][i] - offset(s_["T"][i - 1], sp.max_cantilever)
+            if area(R) >= 1e-3:
+                _build_props(levels, i, R, s_["T"], s_["projs"], sp, s_["warnings"])
+        st = Stack(name=s_["name"], levels=levels, tower=tower if host == k else None,
+                   lattice_step=C.BASEPLATE_DIMENSIONS,
+                   warnings=s_["warnings"] + (plate_warn if k == (host if host is not None else 0) else []),
+                   build_plate=bi, stack_rotation=s_["rot"], position=tuple(float(v) for v in s_["centre"]))
+        _estimate(st, sp)
+        stacks.append(st)
+    bpl = BuildPlate(index=bi, stacks=stacks, tower=tower, tower_host=host, separator_layers=n_plate,
+                     warnings=plate_warn)
+    bpl.height = max(st.height for st in stacks)
+    bpl.swaps = plate_swaps(stacks)
+    return bpl
+
+
+def plate_swaps(stacks) -> int:
+    """Filament swaps of a build plate from the union of every stack's layers (T0 plate / T1 separator).
+
+    A layer that needs both filaments counts as 2 swaps; aligned stacks never have one."""
+    need = defaultdict(set)
+    for st in stacks:
+        for lv in st.levels:
+            for k in range(lv.plate.z0_layers, lv.plate.z1_layers):
+                need[k].add(0)
+            if lv.index > 0:
+                for k in range(st.levels[lv.index - 1].plate.z1_layers, lv.plate.z0_layers):
+                    need[k].add(1)
+    swaps, cur = 0, None
+    for k in sorted(need):
+        tools = sorted(need[k])
+        if cur is not None and cur not in tools:
+            swaps += 1
+        if len(tools) == 2:
+            swaps += 1
+        cur = tools[-1] if len(tools) == 2 else tools[0]
+    return swaps
+
+
+def _place(chunk, local, cls_of, sp):
+    """xy placement (rotation + lattice-anchored translation), temporary frame.
+
+    Per plate, among the allowed rotations and the four lattice anchorings, pick the one that
+    leaves the least of its land without support: first the area needing a prop (beyond
+    max_cantilever), then the area beyond 0.5 mm of the lower top, then the largest overlap.
+    (Overlap alone ties for segments whose paddings sit on different sides.)"""
+    placed = []  # (desc, set, flipped, rot, M_xy (4x4 without z), L)
+    prev = None
+    memo = {}
+    for i, (d, si) in enumerate(chunk):
+        flipped = not (i == 0 and sp.first_plate_upright)
+        L = local(d, flipped)
+        if prev is None:
+            placed.append((d, si, flipped, 0, np.eye(4), L))
+            prev = (L, np.eye(4), _block_after(L, 0))
+            continue
+        pL, pM, pblock = prev
+        key = (pL.desc.key, pL.flipped, L.desc.key, flipped)
+        if key not in memo:
+            # evaluate relative to the lower plate at identity (cached per pair of segments)
+            pproj = pL.proj
+            pT = pL.top
+            pT_c = offset(pT, sp.max_cantilever)
+            pT_h = offset(pT, 0.5)
+            pb = _block_after(pL, 0)
+            rb = pproj.bounds()
+            ref_dims = (rb[2] - rb[0], rb[3] - rb[1])
+            best = None
+            for rot in _allowed_rots(L, ref_dims):
+                b = _block_after(L, rot)
+                for ax in ("min", "max"):
+                    for ay in ("min", "max"):
+                        tx = (pb[0] - b[0]) if ax == "min" else (pb[2] - b[2])
+                        ty = (pb[1] - b[1]) if ay == "min" else (pb[3] - b[3])
+                        M = m_translate(tx, ty, 0) @ m_rot_z(rot)
+                        Dm = apply_m2(L.d_if, M)
+                        score = (round(area(Dm - pT_c), 3), round(area(Dm - pT_h), 3),
+                                 -round(area(apply_m2(L.proj, M) ^ pproj), 3))
+                        if best is None or score < best[0]:
+                            best = (score, rot, M)
+            memo[key] = best
+        _, rot, Mrel = memo[key]
+        M = pM @ Mrel
+        placed.append((d, si, flipped, _rot_of(M), M, L))
+        prev = (L, M, None)
+    return placed
+
+
+def _rot_of(M) -> int:
+    c, s_ = M[0, 0], M[1, 0]
+    return {(1, 0): 0, (0, 1): 90, (-1, 0): 180, (0, -1): 270}[(int(round(c)), int(round(s_)))]
+
+
+def _interface_footprint(D_if, T, proj_up, proj_lo, keepout, sp):
+    """Spec section 2 steps 1-4. Returns (F, U_area, info)."""
+    m, b = sp.separator_margin, sp.max_bridge
+    F0 = offset(D_if, m)
+    U = (F0 - T) - offset(T, 0.5)
+    u_area = area(U)
+    if u_area < 1e-3:
+        F = F0
+        U = _empty2d()
+    else:
+        A = T ^ offset(U, b)
+        F = F0 + (closing(U + A, b / 2) ^ offset(U, b))
+    clip = (proj_up + proj_lo) - keepout
+    F = F ^ clip
+    F = _min_feature(F, clip, sp)
+    return F, (0.0 if U.is_empty() else u_area)
+
+
+def _min_feature(F, clip, sp, w_open=0.4, w_min=0.84, min_area=4.0, merge_dist=2.0):
+    if F.is_empty():
+        return F
+    comps = F.decompose()
+    out = []
+    for c in comps:
+        if offset(c, -w_open / 2).is_empty():   # thinner than one line: widen to two lines
+            c = c + (offset(c, w_min / 2) ^ clip)
+        out.append(c)
+    F = union2d(out)
+    comps = F.decompose()
+    small = [c for c in comps if area(c) < min_area]
+    if not small:
+        return F
+    big = union2d([c for c in comps if area(c) >= min_area])
+    extra = []
+    for c in small:
+        near = offset(c, merge_dist) ^ big
+        if not near.is_empty():
+            extra.append((c + near).hull() ^ clip)
+        else:
+            r = 0.2
+            g = c
+            while area(g) < min_area and r < 3:
+                g = offset(c, r) ^ clip
+                r += 0.2
+            extra.append(g)
+    return union2d([F] + extra)
+
+
+def _build_props(levels, i, R, T, projs, sp, warnings):
+    P = offset(R, sp.separator_margin)
+    stand = None
+    for j in range(i - 1, -1, -1):
+        if area(P ^ T[j]) >= 0.5 * area(P):
+            stand = j
+            break
+    passed = range(stand + 1 if stand is not None else 0, i)
+    foot = P - union2d([offset(projs[k], sp.prop_clearance) for k in passed])
+    if stand is not None:
+        foot = foot ^ T[stand]
+    foot = opening(foot, sp.prop_min_width / 2 - 1e-3)
+    if foot.is_empty():
+        warnings.append(f"level {i}: region of {area(R):.1f} mm2 needs a prop but none fits "
+                        f"(min width {sp.prop_min_width})")
+        levels[i].info["prop_failed_area"] = area(R)
+        return
+    pla, petg = [], []
+    k0 = stand + 1 if stand is not None else 0
+    for k in range(k0, i):
+        pk = levels[k].plate
+        pla.append(mf.Manifold.extrude(foot, pk.z1 - pk.z0).translate((0, 0, pk.z0)))
+    for k in range(stand if stand is not None else 0, i):
+        lo, up = levels[k].plate, levels[k + 1].plate
+        petg.append(mf.Manifold.extrude(foot, up.z0 - lo.z1).translate((0, 0, lo.z1)))
+    lv = levels[i]
+    lv.props_pla = mf.Manifold.batch_boolean(pla, mf.OpType.Add) if pla else None
+    lv.props_petg = mf.Manifold.batch_boolean(petg, mf.OpType.Add) if petg else None
+    lv.info["prop_area"] = area(foot)
+    lv.info["prop_stands_on"] = "bed" if stand is None else f"level {stand}"
+
+
+# ============================================================================ prime tower
+_CORNERS = {"rear_left": (0, 1), "rear_right": (1, 1), "front_left": (0, 0), "front_right": (1, 0),
+            "center": (0.5, 0.5)}
+
+
+def _inscribed_square(free: mf.CrossSection, c, hi=42.0) -> float:
+    lo_s, hi_s = 0.0, hi
+    for _ in range(30):
+        mid = (lo_s + hi_s) / 2
+        sq = mf.CrossSection.square((mid, mid)).translate((c[0] - mid / 2, c[1] - mid / 2))
+        if area(sq - free) < 1e-6:
+            lo_s = mid
+        else:
+            hi_s = mid
+    return lo_s
+
+
+def _choose_tower(sts, sp, warnings, height=0.0):
+    """One prime tower per build plate: in a free full-cell column of one of its stacks (nearest
+    tower_near), else beside the stacks. Returns (Tower | None, index of the host stack | None).
+    The tower depth follows the slicer's height rule (tower_size)."""
+    w, dpt = tower_size(sp, height)
+    need = max(w, dpt) + 2 * sp.tower_brim + 2 * sp.tower_clearance
+    nx, ny = _CORNERS[sp.tower_near]
+    target = (nx * sp.bed_size[0], ny * sp.bed_size[1])
+    occupied = union2d([pr for s_ in sts for pr in s_["projs"]])
+
+    if sp.reserve_tower_cell:
+        cands = []   # (centre, free side, stack index, cell index)
+        for k, s_ in enumerate(sts):
+            common = None
+            for (_, _, _, _, M, L) in s_["placed"]:
+                pts = [tuple(float(v) for v in (M @ np.array([x, y, 0, 1.0]))[:2]) for x, y in L.full_cells]
+                if common is None:
+                    common = pts
+                else:
+                    common = [c for c in common
+                              if any(abs(c[0] - q[0]) < 0.05 and abs(c[1] - q[1]) < 0.05 for q in pts)]
+            common = common or []
+            if not common:
+                continue
+            xs = sorted({round(c[0], 2) for c in common})
+            ys = sorted({round(c[1], 2) for c in common})
+            for c in common:
+                sq = mf.CrossSection.square((42.0, 42.0)).translate((c[0] - 21.0, c[1] - 21.0))
+                side = _inscribed_square(sq - occupied, c)
+                cands.append((c, side, k, (xs.index(round(c[0], 2)), ys.index(round(c[1], 2)))))
+        if cands:
+            fitting = [c for c in cands if c[1] >= need - 1e-9]
+            if sp.tower_cell is not None:
+                pick = [c for c in cands if c[3] == tuple(sp.tower_cell)]
+                if not pick:
+                    raise ValueError(f"tower_cell {sp.tower_cell} is not a full cell on every level")
+                c, side, k, ci = pick[0]
+            elif fitting:
+                c, side, k, ci = min(fitting, key=lambda t: (t[0][0] - target[0]) ** 2 + (t[0][1] - target[1]) ** 2)
+            else:
+                c = None
+                warnings.append(f"no cell column fits the {w:g} x {dpt:.1f} mm tower (+ brim + clearance = "
+                                f"{need:.1f} mm; largest free square {max(t[1] for t in cands):.2f}): "
+                                "prime tower placed beside the stacks")
+            if c is not None:
+                keep = mf.CrossSection.square((side, side)).translate((c[0] - side / 2, c[1] - side / 2))
+                return (Tower(inside=True, centre=c, corner=(c[0] - w / 2, c[1] - dpt / 2), width=w, depth=dpt,
+                              brim=sp.tower_brim, keepout=keep, keepout_square=side,
+                              max_tower_size=side - 2 * sp.tower_clearance, cell_index=ci, host=sts[k]["name"]), k)
+        else:
+            warnings.append("no stack on this build plate has a full cell free on every level: "
+                        "prime tower placed beside the stacks")
+
+    fx, fy = w + 2 * sp.tower_brim, dpt + 2 * sp.tower_brim
+    m = sp.tower_outside_margin
+    # candidate spots tested against every stack's bounding box grown by the margin (fast), the
+    # winner against the exact projections
+    boxes = []
+    for s_ in sts:
+        b = union2d(s_["projs"]).bounds()
+        boxes.append((b[0] - m, b[1] - m, b[2] + m, b[3] + m))
+    blocked = offset(occupied, m)
+    xs = np.arange(m, sp.bed_size[0] - m - fx + 1e-9, 1.0)
+    ys = np.arange(m, sp.bed_size[1] - m - fy + 1e-9, 1.0)
+    cand = []
+    for x in xs:
+        for y in ys:
+            if any(not (x + fx <= b[0] or b[2] <= x or y + fy <= b[1] or b[3] <= y) for b in boxes):
+                continue
+            cx, cy = float(x + fx / 2), float(y + fy / 2)
+            cand.append(((cx - target[0]) ** 2 + (cy - target[1]) ** 2, (cx, cy), (x, y)))
+    best = None
+    for dist, c, (x, y) in sorted(cand):
+        r = mf.CrossSection.square((fx, fy)).translate((x, y))
+        if area(r ^ blocked) < 1e-9:
+            best = (dist, c)
+            break
+    if best is None:
+        warnings.append("no free bed space for the prime tower")
+        return None, None
+    cx, cy = best[1]
+    keep = mf.CrossSection.square((fx + 2 * sp.tower_clearance, fy + 2 * sp.tower_clearance)).translate(
+        (cx - fx / 2 - sp.tower_clearance, cy - fy / 2 - sp.tower_clearance))
+    return (Tower(inside=False, centre=(cx, cy), corner=(cx - w / 2, cy - dpt / 2), width=w, depth=dpt,
+                  brim=sp.tower_brim, keepout=keep, keepout_square=max(fx, fy) + 2 * sp.tower_clearance,
+                  max_tower_size=float("inf")), None)
+
+
+# ============================================================================ estimates
+def _estimate(st: Stack, sp: StackParams):
+    vp = sum(lv.plate.manifold.volume() for lv in st.levels)
+    vs = sum(lv.separator.volume() for lv in st.levels if lv.separator is not None)
+    vpp = sum(lv.props_pla.volume() for lv in st.levels if lv.props_pla is not None)
+    vpg = sum(lv.props_petg.volume() for lv in st.levels if lv.props_petg is not None)
+    st.volumes = {"plates": vp, "separators": vs, "props_pla": vpp, "props_petg": vpg}
+    st.grams = {"pla": (vp + vpp) * sp.density_pla / 1000.0, "petg": (vs + vpg) * sp.density_petg / 1000.0}
+    st.height = max(lv.plate.z1 for lv in st.levels)
+    # separator layers hold only PETG, plate layers only PLA (props follow z): 2 swaps per interface
+    st.swaps = 2 * (st.n - 1)

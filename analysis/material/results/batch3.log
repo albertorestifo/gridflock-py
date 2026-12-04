@@ -1,0 +1,4 @@
+default_std    checks PASS slice PASS PLA 501.4 (model 459.6) PETG 66.1 (model 53.1) time 21.45 h  H [85.8] [plan 1s slice 38s]
+aggr_std       checks PASS slice PASS PLA 499.5 (model 463.0) PETG 38.1 (model 29.4) time 20.34 h  H [82.4] [plan 1s slice 37s]
+std_tower22: ERROR RuntimeError:  G-code conflicts detected after slicing. Please make sure the 3mf file can be successfully sliced in the latest Bambu Studio. If the file slices normally in Bambu Studio, try moving the wipe tower further from other models, as we use more conservative parameters for it during upload.
+lat_sepsolid   checks PASS slice PASS PLA 311.3 (model 275.0) PETG 94.2 (model 81.1) time 14.0 h  H [57.0] [plan 1s slice 25s]

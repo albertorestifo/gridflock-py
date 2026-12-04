@@ -1,0 +1,2 @@
+default_std_solidsep checks PASS slice PASS PLA 501.4 (model 459.7) PETG 73.2 (model 60.1) time 21.76 h  H [85.8] [plan 1s slice 49s]
+aggr_std_solidsep checks PASS slice PASS PLA 499.5 (model 463.0) PETG 43.0 (model 34.3) time 20.64 h  H [82.4] [plan 1s slice 64s]

@@ -1,0 +1,176 @@
+# Two-material stacked print: design spec
+
+Replaces GridFlock's air-gap stacking (`compute_segment_position_stacked`, one fused body, slicer supports).
+Target: PLA plates (filament 1) + PETG separators (filament 2), Bambu P2S 256³, slicer supports **off**.
+Not yet printed or sliced; items marked **[verify]** need a test slice/print.
+
+## 0. Facts taken from the source
+
+Profile (`_BASEPLATE_PROFILE`): `(0,0) (0.7,0.7) (0.7,2.5) (2.85,4.65)`, pitch 42, outer radius 4.
+
+| | rib at original bottom | rib at original top | cell through-hole (narrowest) |
+|---|---|---|---|
+| solid | 5.7 mm flat | knife edge (0 mm) | 36.3 mm sq, r 1.15 |
+| `remove_bottom_lip` | 4.3 mm flat | knife edge | 37.7 mm sq, r 1.85 |
+| `hollow` (wall 0.8) | two 0.8 mm rims, 2.7 mm open channel between | knife edge, 0.8 mm solid roof | 37.7 mm sq |
+
+Upright, a plate has no overhang. Flipped, its only down-facing faces are the top land and the two chamfers, which are **exactly 45°**.
+
+## 1. Orientation and alignment
+
+Candidates, per interface (upper on lower), 6x6 solid plate:
+
+| scheme | upper needs | lower offers | supported | PETG / interface |
+|---|---|---|---|---|
+| all upright | 5.7 mm rib | knife edge | no | - |
+| alternate U/F | land on land, then rib on rib | same | land-on-land marginal | ~2 g / ~8 g alternating |
+| **all flipped** | land (0.9 mm) | 5.7 / 4.3 mm rib centred under it | **yes, 100 %** | **~2.6 g** |
+| all flipped, hollow | land | rims either side of a 2.7 mm channel | by bridging | ~10 g |
+
+**Decision: every plate flipped, including the first**, lattice-aligned. One interface type, smallest separator, land always centred on the rib below. The bed sees only the lands (about 5 % of the footprint) **[verify adhesion on textured PEI]**; `first_plate_upright` is an escape hatch (flat ribs on the bed, but interface 1 becomes land-on-land with a 0.4 mm separator cantilever each side).
+
+Hollow keeps the same scheme; the separator becomes a rib-wide strip bridging rim to rim, 3 layers instead of 2. Span is 2.7 mm along a rib, but the 4-way intersections are hollow too when there are no screw sites: by arithmetic the pocket is about 5.3 mm across the diagonal **[verify from the mesh]**, hence `max_bridge = 6`. Hollow is the weakest case of this spec; test-print one interface before a full stack.
+
+XY alignment inside a stack:
+- Anchor on the **cell lattice**, not the bounding box (as upstream does via the padding offset). All cell centres coincide on every level. Required for land-over-rib and for the tower column.
+- Only rigid moves. Per plate choose a z-rotation from {0°, 180°} (plus 90°/270° if the cell block is square) that maximises `area(Proj(plate) ∩ Proj(below))`. A W-padded segment rotated 180° has the footprint of its E-padded sibling. **Never mirror**: a mirrored segment is a different part.
+- Order: largest projected area lowest; ties keep identical footprints adjacent.
+- Residual mismatch after rotation is the r = 4 corner rounding (3.4 mm², reach 1.66 mm). Tolerated, see §3.
+
+## 2. Separator
+
+**Needs support** `D`: faces of the placed upper plate with `n.z < -sin(overhang_angle)`, angle measured from vertical, `overhang_angle = 47°` (threshold −0.731; the chamfers sit at −0.707; 2° tolerance; without it `$fn` facets and float noise mark every chamfer and the cells fill with PETG). Faces touching the bed are excluded.
+`D` splits into `D_if` (within 0.01 mm of the plate's min-z plane) and `D_int` (higher: magnet pockets, connectors, click latches). The separator serves `D_if` only. `D_int` would put PETG inside plate layers (a swap per layer), so it is a check failure, not something to support.
+
+**Offers support** `T`: faces of the lower plate with `n.z > 0.99` within 0.01 mm of its max-z plane.
+
+Footprint:
+1. `F0 = offset(D_if, +margin)`, `margin = 0.4` (one line; stops the PLA edge drooping onto PLA).
+2. Unsupported part `U = F0 − T`, ignoring slivers within 0.5 mm of `T`. If `U` is empty (solid plates), `F = F0`. Otherwise anchors `A = T ∩ offset(U, max_bridge)` and `F = F0 ∪ (closing(U ∪ A, max_bridge/2) ∩ offset(U, max_bridge))`: the strip widens onto both rims only where it has to bridge.
+3. Clip: `F ∩= Proj(upper) ∪ Proj(lower)`; `F -= keepout` (§4). The separator never leaves the plate outline, so it never exceeds the bed or enters a cell.
+4. Minimum feature: every component must survive `opening(0.4)`; thinner parts are widened to 0.84 mm (2 lines) inside the clip region. Components under 4 mm² are merged into a neighbour within 2 mm, otherwise grown to 4 mm².
+
+Thickness: a **full slab of PETG, `separator_layers = 2` (0.4 mm)**, 3 when step 2 found a real bridged span (`U` non-empty); margin and corner cantilevers do not count. Not "thin interface over an air gap": an air gap is what fails today, and one layer leaves pinholes through which PLA welds to PLA. Z-distance is 0: separator bottom face = lower plate top plane, top face = upper plate bottom plane, exactly.
+
+Layer grid: all interface z = `k·layer_height`. Plate height must be a layer multiple, so the slice **stays, repurposed**: `tip_slice = auto` = smallest `s ≥ min_edge_land (0.4)` with `(4.65 + extra − top_slice − s)` on the grid. At 0.2 mm: **s = 0.45, H = 4.20 mm = 21 layers**, interior land 0.9 mm (2 lines), edge half-rib land 0.45 mm (1 line). Upstream's 0.3 gives 4.35 (off grid) and a 0.3 mm edge land. If the user forces `s`, the separator absorbs the remainder downward and a warning is issued. Hollow adds the constraint `hollow_wall − s ≥ 2·lh` (the roof at the ridge is only `hollow_wall` thick), which selects **s = 0.25, H = 4.40**, land 0.5 mm interior / 0.25 mm at open edges, pitch 5.0 mm with 3 layers. The bed plate sits at z = 0; the grid assumes `first_layer_height` is a multiple of `layer_height`, otherwise the first separator absorbs the difference.
+
+Pitch `P = H + n·lh` = 4.60 mm.
+
+```
+ z                 one rib, all flipped, solid            (PETG = ####)
+8.80 ─┐      ┌───────────────┐
+      │       \   plate 2   /        PLA, 21 layers
+      │        │           │
+      │         \_________/   land 0.9
+4.60 ─┤       ####PETG#####   strip 1.7 wide, 2 layers, PETG-only layers
+4.20 ─┤  ┌───────────────────┐  ← 5.7 flat (original bottom of plate 1)
+      │   \     plate 1     /
+      │    │               │         chamfers exactly 45°: unsupported by design
+      │     \_____________/
+0.00 ─┴──────── bed ──────────  land 0.9 on bed
+        cell (36.3 free)  │rib│  cell
+```
+
+## 3. Regions not above the lower plate
+
+`R = D_if − offset(T, max_cantilever)`, `max_cantilever = 2.0 mm`.
+- Reach ≤ 2 mm (corner rounding mismatch): no prop; the separator simply overhangs. Reported as a warning with area.
+- Otherwise a **prop**: column under `R`, footprint `offset(R, +margin)` minus `offset(Proj(every plate it passes), prop_clearance = 0.6)`, minimum width 3 mm, standing on the bed or on the first plate top below it.
+- Material follows z, not part: **PLA in plate layers, PETG in separator bands**. Props therefore add zero swaps, never weld to a plate vertically (PETG band) or laterally (0.6 mm clearance), and no PETG touches the bed.
+- Solid geometry in a third part `props` (filament 1); the user may give it sparse infill. No modelled lattice.
+
+The DoD stacks (same size, rotation-aligned) must produce `props = ∅`; assert it.
+
+## 4. Swaps, purge, prime tower
+
+Plates never share a layer with a separator, so separator layers are PETG-only:
+
+- swaps = `2·(N−1)`, independent of separator thickness
+- height = `N·H + (N−1)·n·lh`; N_max at 256 mm = 55
+
+| N plates | height | swaps | PETG (solid 6x6) |
+|---|---|---|---|
+| 6 | 27.2 mm | 10 | ~13 g |
+| 12 | 54.8 mm | 22 | ~29 g |
+
+**Assumption to confirm:** a 6x6 stack holds 2 segments per set x 6 = 12 plates (504 = 2 x 6 cells). The 28 mm x-padding cannot ride on a 6-cell segment (252 + 28 > 256), so it is a separate strip stack. Purge per swap is the slicer's PLA↔PETG flush volume; do not reduce it and do not flush into infill, PETG contamination kills PLA layer bonding. Roughly 0.3–0.5 g and 1–1.5 min per swap **[verify]**.
+
+**Tower inside a cell.** Plates fill the bed, so the tower stands in a through-hole:
+- Guaranteed free column = intersection over all levels of the cell hole = **36.3 x 36.3 mm** (r 1.15) with lip, **37.7 x 37.7** without lip / hollow. Step 3 guarantees the separator adds nothing.
+- Keep-out = that square, bed to top. Tower incl. its brim must fit with `tower_clearance = 1.5` per side: **≤ 33.3 x 33.3 mm** (34.7 without lip). The user must set tower width/brim accordingly; values are printed by the exporter along with the tower centre in bed coordinates.
+- Cell choice: must be a full 1x1 normal cell present at the same lattice position on **every** level; among those, the one nearest `tower_near` (default: bed corner nearest the purge chute **[verify for P2S]**). Override with `tower_cell = [ix, iy]`.
+- Height: plan for a tower as tall as the stack (54.8 mm for N = 12; the slicer may stop it at the last swap, 50.6 mm). The keep-out runs bed to top either way. It is a PLA/PETG laminate, weak, but the cell walls contain it.
+- **[verify]** Bambu Studio accepts a tower inside an object's bounding box. Stacks without a full cell (padding strips) need the tower outside; check bed space.
+
+## 5. Removal
+
+Twist or pry at a corner; PETG does not weld to PLA, the separator comes out as a grid of strips. Dry the PETG (wet PETG strings into the cells). PETG and Support-for-PLA use the same geometry; PETG gets `n ≥ 2` always (1 layer of 1.7 mm strip is not a closed film), Support-for-PLA may use 1 on solid plates. Hollow bridging strips: 3 for both.
+
+## 6. Algorithm
+
+```
+plates = [place(seg) for seg in stack]         # flip about Y, lattice-anchored
+order  = sort(plates, by=-area(proj))
+for i, p in enumerate(order):
+    p.rot = argmax(rot in allowed(p), area(proj(p@rot) ∩ proj(order[i-1])))
+    p.z0  = i * P                              # H on grid via tip_slice
+keepout = cell_hole_square(choose_tower_cell(order)) 
+sep, props = [], []
+for lo, up in pairs(order):
+    D_if, D_int = down_faces(up, 47°)          # n.z < -sin(47°); 2D, split by z
+    T   = top_faces(lo)
+    F0  = offset(D_if, margin)
+    U   = drop_slivers(F0 − T, 0.5)
+    F   = F0 if not U else F0 ∪ (closing(U ∪ (T ∩ offset(U, b)), b/2) ∩ offset(U, b))
+    F   = (F ∩ (proj(up) ∪ proj(lo))) − keepout
+    F   = enforce_min_width(F, 0.84); F = merge_islands(F, 4 mm², 2 mm)
+    n   = separator_layers_bridge if U else separator_layers
+    sep += extrude(F, lo.zmax, up.z0)          # exact planes, z-distance 0
+    R   = D_if − offset(T, max_cantilever)
+    if R: props += build_props(R, order[:i], bands)
+separator = union(sep) − union(plates)
+export 3MF object: parts {plates: fil 1, separator: fil 2, props: fil 1 if any}
+```
+(`n` feeds `P`; compute it in a first pass.)
+
+## 7. Checks (all must pass; W = warning)
+
+1. `vol(plates ∩ separator) = 0`, `vol(plates ∩ props) = 0`.
+2. Plates pairwise: no contact, min z-gap = `n·lh`, xy gap to props ≥ 0.6.
+3. Coverage: `D_if − F` empty for every non-bed plate, except inside `max_cantilever` reach (W).
+4. `D_int` area = 0 (else fail: extra swaps).
+5. Separator support: `erode(F − T, max_bridge/2)` empty; every component of `F` overlaps `T` by ≥ 2 mm²; cantilever ≤ 0.5 mm, or ≤ `max_cantilever` at outline corners (W).
+6. Every plate, separator and prop z-face lies on `k·lh` (±1e-6); `flh` multiple of `lh` (W). Hollow: roof left after slice ≥ 2·lh.
+7. Separator z-ranges are disjoint from all plate z-ranges (PETG-only layers); no PETG at z = 0.
+8. Bed plate: contact area ≥ `min_bed_contact` (W).
+9. Height ≤ 256; footprint incl. props within bed minus `bed_margin`.
+10. Free column: `proj(everything) ∩ keepout = ∅`; inscribed square ≥ tower + 2·clearance; chosen cell exists on every level.
+11. Each part is a valid manifold; plate volumes equal their unstacked volumes (nothing was cut).
+12. Report: N, height, swaps, separator volume/mass, tower centre and max size.
+
+## 8. Parameters
+
+| name | default | range |
+|---|---|---|
+| `stack_mode` | `two_material` | `air_gap`, `two_material` |
+| `stack_layer_height` | 0.2 | 0.08–0.32 |
+| `stack_first_layer_height` | 0.2 | 0.1–0.4 |
+| `stack_group` | `by_size` | `by_size`, `all` |
+| `stack_copies` | 1 (DoD: 6) | 1–50 |
+| `first_plate_upright` | false | bool |
+| `tip_slice` | `auto` (0.45; hollow 0.25) | auto, 0–1.0 |
+| `min_edge_land` | 0.4 | 0.2–1.0 |
+| `separator_material` | `petg` | `petg`, `support_pla` |
+| `separator_layers` | 2 | 1–5 |
+| `separator_layers_bridge` | 3 | 2–6 |
+| `separator_margin` | 0.4 | 0–1.5 |
+| `overhang_angle` | 47 | 45–60 |
+| `max_bridge` | 6.0 | 0–8 |
+| `max_cantilever` | 2.0 | 0–4 |
+| `prop_clearance` | 0.6 | 0.3–1.5 |
+| `prop_min_width` | 3.0 | 1.5–10 |
+| `reserve_tower_cell` | true | bool |
+| `tower_cell` | `auto` | auto, [ix, iy] |
+| `tower_near` | `rear_left` | 4 corners, `center` |
+| `tower_clearance` | 1.5 | 0.5–4 |
+| `bed_size` / `bed_margin` / `max_height` | 256x256 / 0.25 / 256 | - |

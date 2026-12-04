@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GridFlock configurator</title>
+<link rel="stylesheet" href="css/app.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div class="app" id="app" data-busy="false">
+
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+        <path d="M2.5 2.5h15v15h-15z M7.5 2.5v15 M12.5 2.5v15 M2.5 7.5h15 M2.5 12.5h15" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      </svg>
+      <span class="brand-name">GridFlock</span>
+      <span class="brand-sub">baseplate configurator</span>
+    </div>
+
+    <div class="topbar-config">
+      <span class="config-name" id="configName" title="Active configuration">Untitled</span>
+      <details class="menu" id="configMenu">
+        <summary class="btn">Configs
+          <svg viewBox="0 0 10 6" width="9" height="6" aria-hidden="true"><path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+        </summary>
+        <div class="menu-panel" role="group" aria-label="Saved configurations">
+          <div class="menu-heading">Saved in this browser</div>
+          <ul class="saved-list" id="savedList"></ul>
+          <form class="save-form" id="saveForm">
+            <input type="text" id="saveName" placeholder="Name this config" aria-label="Config name" autocomplete="off" maxlength="60">
+            <button class="btn" type="submit">Save</button>
+          </form>
+          <div class="menu-sep"></div>
+          <button class="menu-item" type="button" id="downloadConfig">Download as JSON</button>
+          <button class="menu-item" type="button" id="uploadConfig">Load from JSON file…</button>
+          <button class="menu-item" type="button" id="resetConfig">Reset all to defaults</button>
+          <input type="file" id="uploadInput" accept="application/json,.json" hidden>
+        </div>
+      </details>
+    </div>
+
+    <div class="topbar-actions">
+      <button class="btn" type="button" id="exportStl" title="One STL per stack and material, zipped">
+        <span class="btn-label">Export STLs (.zip)</span>
+      </button>
+      <button class="btn btn-primary" type="button" id="export3mf" title="All stacks as two-part objects for Bambu Studio">
+        <span class="btn-label">Export 3MF</span>
+      </button>
+    </div>
+  </header>
+
+  <aside class="params" aria-label="Parameters">
+    <div class="presets" id="presets"></div>
+    <form class="param-form" id="paramForm" autocomplete="off" novalidate></form>
+    <div class="hint" id="hint" aria-live="polite">
+      <span class="hint-empty">Hover or focus a parameter to see what it does.</span>
+    </div>
+  </aside>
+
+  <main class="viewport" id="viewport" data-mode="layout">
+    <div class="progress" aria-hidden="true"></div>
+    <canvas id="canvas" aria-label="3D preview"></canvas>
+    <div class="labels" id="labels" aria-hidden="true"></div>
+
+    <div class="vp-top">
+      <div class="tabs" id="viewTabs" role="tablist" aria-label="View"></div>
+      <div class="vp-tools">
+        <div class="seg" role="group" aria-label="Projection">
+          <button type="button" data-proj="persp" aria-pressed="true" title="Perspective camera">Persp</button>
+          <button type="button" data-proj="ortho" aria-pressed="false" title="Orthographic camera">Ortho</button>
+        </div>
+        <div class="seg" role="group" aria-label="Standard views">
+          <button type="button" data-dir="top">Top</button>
+          <button type="button" data-dir="front">Front</button>
+          <button type="button" data-dir="side">Side</button>
+          <button type="button" data-dir="iso">Iso</button>
+        </div>
+        <button class="btn" type="button" id="fitBtn" title="Fit to view (F)">Fit</button>
+      </div>
+    </div>
+
+    <div class="vp-bottom">
+      <div class="stack-controls" id="stackControls">
+        <label class="slider">
+          <span class="slider-name">Explode</span>
+          <input type="range" id="explode" min="0" max="1" step="0.01" value="0">
+          <output id="explodeOut">off</output>
+        </label>
+        <label class="slider">
+          <span class="slider-name">Section</span>
+          <input type="range" id="section" min="0" max="1" step="0.005" value="0">
+          <output id="sectionOut">off</output>
+        </label>
+        <div class="seg seg-small" role="group" aria-label="Section axis">
+          <button type="button" data-axis="y" aria-pressed="true" title="Cut from the front">Front</button>
+          <button type="button" data-axis="x" aria-pressed="false" title="Cut from the right side">Side</button>
+        </div>
+      </div>
+      <div class="legend" id="legend"></div>
+    </div>
+
+    <div class="tip" id="tip" hidden></div>
+    <div class="vp-message" id="vpMessage" hidden></div>
+  </main>
+
+  <aside class="summary" id="summary" aria-label="Print plan"></aside>
+
+  <footer class="statusbar">
+    <span class="status" id="status" role="status"><span class="status-dot"></span><span id="statusText">Loading schema</span></span>
+    <span class="status-right" id="statusRight"></span>
+  </footer>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

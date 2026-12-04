@@ -1,0 +1,4 @@
+default_lat    checks PASS slice PASS PLA 234.0 (model 197.7) PETG 64.3 (model 51.2) time 9.95 h  H [57.0] [plan 1s slice 24s]
+aggr_lat       checks PASS slice PASS PLA 228.7 (model 197.7) PETG 42.9 (model 34.2) time 9.0 h  H [53.6] [plan 1s slice 17s]
+aggr_lat_notower checks PASS slice PASS PLA 207.3 (model 197.7) PETG 37.3 (model 34.2) time 7.25 h  H [53.6] [plan 0s slice 23s]
+lat_lean       checks PASS slice PASS PLA 260.2 (model 223.8) PETG 69.8 (model 56.7) time 11.11 h  H [57.0] [plan 2s slice 36s]

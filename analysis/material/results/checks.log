@@ -1,0 +1,10 @@
+std         vol/set   117437 H 4.20 fit True play 0.24-0.24 contact>=  37.1 bridges 0.00 voids 0 unsup 0.0 capture {'x': 2.75, 'diag': 2.75}
+std_nolip   vol/set   114553 H 4.20 fit True play 0.24-0.24 contact>=  37.1 bridges 0.00 voids 0 unsup 0.0 capture {'x': 2.75, 'diag': 2.75}
+std_top35   vol/set    95792 H 3.00 fit True play 0.24-0.24 contact>=  37.1 bridges 0.00 voids 0 unsup 0.0 capture {'x': 1.547, 'diag': 1.547}
+std_top30   vol/set    84642 H 2.60 fit True play 0.24-0.24 contact>=  37.1 bridges 0.00 voids 0 unsup 0.0 capture {'x': 1.141, 'diag': 1.156}
+lowpro      vol/set    81759 H 2.60 fit True play 0.24-0.24 contact>=  37.1 bridges 0.00 voids 0 unsup 0.0 capture {'x': 1.141, 'diag': 1.156}
+lat         vol/set    53576 H 2.60 fit True play 0.24-0.24 contact>=   7.1 bridges 0.00 voids 0 unsup 0.0 capture {'x': 1.141, 'diag': 1.156}
+lat_rib08   vol/set    50299 H 2.60 fit True play 0.24-0.24 contact>=   7.1 bridges 0.00 voids 0 unsup 0.0 capture {'x': 1.141, 'diag': 1.156}
+lat_post10  vol/set    51595 H 2.60 fit True play 0.24-0.24 contact>=   5.1 bridges 0.00 voids 0 unsup 0.0 capture {'x': 1.141, 'diag': 1.156}
+lat_rim2    vol/set    52585 H 2.60 fit True play 0.24-0.24 contact>=   7.1 bridges 0.00 voids 0 unsup 0.0 capture {'x': 1.141, 'diag': 1.156}
+lat_lean    vol/set    47028 H 2.60 fit True play 0.24-0.24 contact>=   5.1 bridges 0.00 voids 0 unsup 0.0 capture {'x': 1.141, 'diag': 1.156}

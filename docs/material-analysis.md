@@ -1,0 +1,102 @@
+# Material analysis: DoD stacked job (280×504 drawer, 6 sets, P2S, PLA + PETG)
+
+All numbers are Bambu Studio CLI 02.09.02.62 slices of the real job, each run through `plan_stacks` → `check_plan(full)` → 3MF → slice → `verify_slice` (all PASS unless stated), using a frozen package copy (`analysis/material/snap/`, taken before the ongoing `stacking.py` edits). The functional checks reuse `tests/test_lightweight.py` (bin fit, flipped print, stack support) on the **as-printed** bodies of the job's own segments (5.5×4 plates and 1×4 strips, 9 cells including corners, outline edges and the strip), with the tip slice applied. They also add a *capture range*: the largest lateral offset from which a bin foot lowered straight down still slides into its seat.
+
+Scripts are in `analysis/material/`: `variants.py`, `checks.py`, `gcode_breakdown.py`, `diff.py`, `table.py`. Results are in `analysis/material/results/` (`table.txt`, `checks.json`, one JSON per variant).
+
+## 1. Where the material goes (current `jobs/dod.json`)
+
+The job is one build plate holding 2 stacks × 18 plates: 5.5×4-cell plates (234.5×168) and 1×4 strips (45.5×168). The stacks are 85.8 mm tall, with 34 swaps and 28.1 h of printing. My G-code parse matches Bambu's own totals to 0.1 g.
+
+| bucket | PLA g | PETG g | time h |
+|---|---|---|---|
+| plates: outer + inner walls | 362.1 | – | 12.0 |
+| plates: internal solid infill | 89.4 | – | 3.5 |
+| plates: sparse infill (15 % grid) | 71.5 | – | 2.3 |
+| plates: top skin / bridge / floating shell / gap fill | 128.7 | – | 3.4 |
+| separators (3 layers, 1.7 mm strips) | – | 53.1 | – |
+| prime tower (26 mm) | 26.8 | 8.2 | 2.0 |
+| flush (17 × 700 mm³ PLA, 17 × 230 mm³ PETG) | 15.0 | 4.9 | 1.0 |
+| travel, swaps, other (times above include separator walls) | – | – | 3.9 |
+| **total** | **693.7** | **66.1** | **28.1** |
+
+- **Per plate (estimated, not sliced singly):** a 5.5×4 plate is about 29 g (39 g if solid) and a strip about 7 g. The slicer prints about 73 % of the solid volume.
+- **The plates are 86 % of the job, and walls are 55 % of the plate PLA.** The remaining ~290 g is infill and skins. That 290 g is the real slicer lever.
+- **Purge is not the biggest waste lever.** Flush (19.9 g, 1.0 h) is smaller than the tower (35 g, 2.0 h). Only 5.4 g of the tower is on the 34 swap layers. Bambu prints about 9 dense layers around every swap pair at 0.16 g each, and a 0.04 g shell on every other layer.
+- **Swaps are already at the minimum.** With both stacks in lockstep, the count is 2·(18−1) = 34. The alternative segmentation y = [6, 6] needs two build plates, which means 44 swaps. Separator thickness and margin never change the count.
+- **Lattice (`dod-lattice.json`) already exists:** 311.3 g PLA, 69.8 g PETG, 12.9 h. Its plates print at **2.6 mm**, not 3.0: the stack tip slice of 0.4 is cut on top of `plate_top` 3.0.
+
+**Functional finding (correctness, not savings).** Bambu treats the faces between the separator and the plates as *internal*. The separators are therefore sliced with 15 % sparse infill rather than as a solid film:
+- standard job: 2.5 g of sparse PETG;
+- lattice job: 5.8 g, under the 12 mm post tops.
+
+On the lattice, the PLA land prints over a 15 % PETG grid. That risks a rough plate face and mechanical keying into the separator. The fix is a per-part `sparse_infill_density: 100%` on the `separators` part. It costs +7.1 g PETG / +0.3 h on standard and +24.4 g / +1.1 h on lattice, and both recommended sets include it. An untested alternative is the global `interface_shells`, which would also thicken the plates.
+
+## 2. Options, measured (Δ against their own baseline)
+
+| # | option | ΔPLA | ΔPETG | Δtime h | function / risk |
+|---|---|---|---|---|---|
+| 1 | plates: `sparse_infill_density 0%`, `top_shell_layers 3`, `top_shell_thickness 0`, `ensure_vertical_shell_thickness disabled` (per part) | −167.4 | 0 | −4.9 | low: ribs become hollow under a 0.6 mm skin; walls unchanged. The skin bridges up to **5.9 mm** at the 4-way nodes without the lip (6.4 mm with the lip): inside the ~6 mm limit, but borderline (`skin_span.py`). Without the shell flag: −150.3 g, −5.4 h |
+| 2 | `remove_bottom_lip` | −21.7 | 0 | −1.9 | very low: band, play (0.24) and capture (2.75 mm) unchanged; 37 mm contact per side |
+| 3 | separator margin 0.4 → 0.2 | −4.5 | −9.0 | −0.7 | low–medium: 0.2 mm PETG beyond the 0.9 land |
+| 4 | separators 3 → 2 layers | +0.5 | −20.3 | −0.85 | medium: Bambu wiki says 3; a 0.4 mm film may have pinholes where PLA welds to PLA |
+| 5 | flush 700/230 → 450/150 mm³ | −5.4 | −1.7 | ≈ −0.3 (est.) | medium: **below Bambu's own rule** for support-type filaments (230 into, ≥ 700 out of PETG); white↔black is the worst colour case; contamination may bond plate to separator; test one interface first |
+| 6 | prime tower off | −26.8 | −8.1 | −2.15 | medium–high: no pressure stabilisation after a swap; the first separator line may under-extrude |
+| 7 | tower 26 → 18 / 22 mm | – | – | – | **does not slice:** "G-code conflicts" with the cell keep-out; cause not diagnosed (the planner assumes a square tower; Bambu sizes the depth itself). Saving unknown; rib wall and brim were not tested |
+| 8 | `plate_top 3.5` (prints 3.0 mm) | −229.8 | +27.7 | −8.5 | **function trade:** capture 2.75 → 1.55 mm; the wider land needs more PETG |
+| 9 | `plate_top 3.0` / lowpro (print 2.6 mm) | −297 / −316 | +31.5 / +16.4 | −12.9 / −15.1 | capture 1.14 mm, same as lattice |
+| 10 | `wall_loops 1` | −110.5 | −3.0 | −1.6 | **rejected:** breaks the 2-line wall rule |
+| L1 | lattice: plates lean (#1 settings) | −51.1 | 0 | −1.8 | low |
+| L2 | lattice: `lattice_rib 0.84` (2 lines) | −26.1 | −5.5 | −1.0 | low–medium: thinner ribs between posts, contact unchanged. Gap fill drops 49 → 22 g; where the remaining 22 g sits (ribs, posts or rim) was not located |
+| L3 | lattice: separators 2 layers | 0 | −21.6 | −0.86 | medium (as #4) |
+| L4 | lattice: `lattice_post 10` | −7.1 | −1.5 | −0.5 | poor ratio: band contact 7.1 → 5.1 mm per side |
+| L5 | lattice: `lattice_rim 2` | −5.2 | −1.1 | **+0.6** | rejected |
+| L6 | lattice: `plate_top 2.8` | – | – | – | infeasible: the tip slice would cut below 2.5 |
+
+Not worth pursuing: sparse separators (standard strips are already all perimeter; on the lattice they are the bug above); open-frame padding (the DoD has 3.5 mm of padding); flush into infill (the first PLA layer after a swap is the land, with no infill); "no sparse tower layers" (the nozzle would dive into an 85 mm cell well).
+
+**Ranking by grams per unit of risk:**
+1. #1 lean plate settings (≈ −167 g, low)
+2. lattice L1 / L2
+3. #2 remove the lip
+4. #3 separator margin
+5. #4 / L3 two separator layers
+6. #5 flush
+7. #6 tower off
+
+The lattice and low-profile families are the biggest saving per gram. They are a deliberate trade: capture range falls 2.75 → 1.14 mm, and lattice band contact falls 37 → 7 mm per side. Play, interference, the 0.7–2.5 contact band, flipped printability (no bridges, no voids) and stack support (0 mm² unsupported) pass for every geometry variant.
+
+## 3. Recommended sets (sliced, full DoD job, checks and slice verify PASS)
+
+**Recommended default: keeps every function of the current standard plate** (`default_std_solidsep`):
+- params: `remove_bottom_lip: true`, otherwise as `jobs/dod.json`;
+- per-part `plates`: `sparse_infill_density "0%"`, `top_shell_layers 3`, `top_shell_thickness 0`, `ensure_vertical_shell_thickness "disabled"`;
+- per-part `separators`: `sparse_infill_density "100%"`;
+- stack params, flush and tower unchanged.
+
+**Recommended aggressive (standard geometry)** (`aggr_std_solidsep`): the default, plus
+- `separator_layers 2`, `separator_layers_bridge 2`, `separator_margin 0.2`;
+- `flush_volumes {"1,2": 150, "2,1": 450}`.
+
+**Lattice sets: only if the lower capture range is acceptable.** Capture falls from 2.75 to 1.14 mm, and the guiding chamfer is on the list of things not to trade. This already applies to `dod-lattice.json` today.
+- default (`default_lat_solidsep`): `lightweight_style 1`, `lattice_rib 0.84`, the same plate and separator per-part settings;
+- aggressive (`aggr_lat_solidsep`): the lattice default plus the aggressive stack and flush values. Turning the tower off as well (`enable_prime_tower false`) saves about another 27 g and 1.75 h, but that combination was only sliced without the solid separators.
+
+| set | PLA g | PETG g | total g | time h | vs current std (759.8 g, 28.1 h) |
+|---|---|---|---|---|---|
+| current std | 693.7 | 66.1 | 759.8 | 28.10 | – |
+| **default (std)** | 501.4 | 73.2 | **574.6** | **21.8** | −185 g (−24 %), −6.3 h |
+| aggressive (std) | 499.5 | 43.0 | 542.5 | 20.64 | −217 g (−29 %), −7.5 h |
+| current lattice | 311.3 | 69.8 | 381.1 | 12.92 | – |
+| default (lattice) | 234.0 | 88.7 | 322.7 | 11.04 | −59 g vs lattice (−437 g vs std) |
+| aggressive (lattice) | 228.7 | 59.1 | 287.8 | 9.73 | −93 g vs lattice (−472 g vs std) |
+
+**Not verified:**
+- warping or flatness of hollow (0 % infill) ribs;
+- adhesion and release with 2-layer separators and the reduced flush;
+- separator release with solid PETG.
+
+Print one 2-plate interface of each before committing a 20-hour job. Implementing any of this means:
+- the exporter writing `Part.settings` for `plates` and `separators`;
+- new defaults in `StackParams` and `MIXED_PLA_PETG_DEFAULTS`;
+- planner support for a non-square tower.

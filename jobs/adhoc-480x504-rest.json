@@ -1,0 +1,21 @@
+{
+  "name": "adhoc-480x504-rest",
+  "out_dir": "out",
+  "params": {
+    "plate_size": [480, 504],
+    "bed_size": [256, 256],
+    "connector_intersection_puzzle": false,
+    "numbering": false,
+    "remove_bottom_lip": true
+  },
+  "stack": {},
+  "custom_stack": {
+    "pieces": [
+      {"segi": [0, 0], "count": 20, "connector": [false, true, false, false],
+       "note": "universal padded 177x252: (0,0) with the NW corner rounded too (= (0,0) ∩ its y-mirror); turned 180° it fits the east column"},
+      {"segi": [1, 1], "count": 6, "note": "126x252"},
+      {"segi": [1, 2], "count": 6, "note": "126x168"},
+      {"segi": [1, 0], "count": 6, "note": "126x84"}
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "dod-hollow",
+  "out_dir": "out",
+  "params": {
+    "plate_size": [
+      280,
+      504
+    ],
+    "bed_size": [
+      256,
+      256
+    ],
+    "connector_intersection_puzzle": false,
+    "numbering": false,
+    "segment_strategy": "max",
+    "hollow": true
+  },
+  "sets": 6,
+  "stack": {}
+}
