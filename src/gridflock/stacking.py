@@ -68,8 +68,8 @@ class StackParams:
     max_stack_aspect: float = 3.0       # stack height / smallest footprint side; taller stacks are split
                                         # into side-by-side siblings when that costs no build plate (0 = off)
     plate_print_profile: str = "lean"   # "lean": per-part plate settings verified in
-                                        # docs/material-analysis.md (0 % sparse infill, 3 top layers,
-                                        # no ensure-vertical-shell); "slicer": process defaults
+                                        # docs/material-analysis.md (12 % crosshatch sparse infill,
+                                        # 3 top layers, no ensure-vertical-shell); "slicer": process defaults
     flush_pla_to_petg: float = 230.0    # mm^3 flushed when switching plates -> separators (Bambu rule)
     flush_petg_to_pla: float = 700.0    # mm^3 flushed when switching separators -> plates (Bambu rule)
     bed_size: tuple = (256.0, 256.0)
@@ -1248,7 +1248,10 @@ def _min_feature(F, clip, sp, w_open=0.4, w_min=0.84, min_area=4.0, merge_dist=2
 
 
 def _build_props(levels, i, R, T, projs, sp, warnings):
-    P = offset(R, sp.separator_margin)
+    # at least prop_min_width wide: R is often a thin wall (e.g. the 0.8 mm outer wall of an
+    # open-frame padding hanging past the plate below), which a margin-only offset would leave
+    # narrower than the opening below and drop (lattice 520x480, 2 sets: mirrored corner pieces)
+    P = offset(R, max(sp.separator_margin, sp.prop_min_width / 2))
     stand = None
     for j in range(i - 1, -1, -1):
         if area(P ^ T[j]) >= 0.5 * area(P):

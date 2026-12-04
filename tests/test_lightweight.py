@@ -249,9 +249,10 @@ def test_top_chamfer_follows_plate_top():
     assert top[2] == pytest.approx(126 - 1, abs=0.05)
 
 
-# Volume bands relative to the upstream standard segment (same config)
-VOLUME_BANDS = {"hollow": (0.40, 0.60), "hollow_skin": (0.47, 0.65), "lowpro": (0.70, 0.85),
-                "lowpro_hollow": (0.40, 0.55), "lattice": (0.35, 0.50)}
+# Volume bands relative to the upstream standard segment (same config). hollow_skin includes the
+# solid node plugs of closed cores (lightweight.HOLLOW_NODE_PLUG; 0.68 on dod).
+VOLUME_BANDS = {"hollow": (0.40, 0.60), "hollow_skin": (0.47, 0.70), "lowpro": (0.70, 0.85),
+                "lowpro_hollow": (0.40, 0.58), "lattice": (0.35, 0.50)}
 
 
 @pytest.mark.parametrize("cfg", ["six", "dod"])

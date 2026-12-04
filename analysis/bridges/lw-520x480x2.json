@@ -1,0 +1,1 @@
+{"name":"lw-520x480x2","out_dir":"out/lw","params":{"plate_size":[520,480],"bed_size":[256,256],"connector_intersection_puzzle":false,"numbering":false,"segment_strategy":"max","lightweight_style":1},"sets":2,"stack":{}}

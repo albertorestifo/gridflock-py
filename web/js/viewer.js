@@ -187,7 +187,7 @@ export function createViewer({ canvas, container, labelsEl, onHover }) {
         [[0, 0, 0], [0, 0, limit], [bx, 0, 0], [bx, 0, limit], [bx, by, 0], [bx, by, limit], [0, by, 0], [0, by, limit]],
         COLORS.limit, { dashed: true, segments: true, opacity: 0.55 },
       ));
-      addLabel(`Z limit ${fmt(limit)}`, [0, 0, limit], 'label-limit');
+      addLabel(`Printer height ${fmt(limit)} mm`, [0, 0, limit], 'label-limit');
     }
 
     if (tower) {

@@ -4,6 +4,40 @@ All numbers are Bambu Studio CLI 02.09.02.62 slices of the real job, each run th
 
 Scripts are in `analysis/material/`: `variants.py`, `checks.py`, `gcode_breakdown.py`, `diff.py`, `table.py`. Results are in `analysis/material/results/` (`table.txt`, `checks.json`, one JSON per variant).
 
+## 0. Correction (2026-12-04): the 0 % infill "lean" profile printed unanchored bridges
+
+**What was wrong.** Lean option #1 below (`sparse_infill_density 0%`) made every plate hollow inside its walls. The plate is mostly a frame of solid ribs (4.3 mm wide at the top of the flipped plate) and edge strips, so this left channels about 2.6 mm wide. Bambu closed each channel's top skin with bridge lines running *along* the channel, anchored only at its ends. The first top layer of every plate had Bridge lines up to 254 mm (DoD) and 175 mm (adhoc 480×504). The layer under it had "Floating vertical shell" lines up to 166 mm and 244 mm. Nothing was under any of these lines.
+
+The "≤ 5.9 mm skin bridge" figure in #1 measured the gap *across* the rib, not the direction Bambu actually prints. Slicing evidence and scripts are in `analysis/bridges/` (`variants.py`, `rescan.py`, `table.py`; `results/table.md` lists every run).
+
+**Baseline.** The `slicer` profile (15 % grid) also prints 254 mm lines along the ribs. Those lines rest on the grid every ≤ 7 mm (max unsupported span 6.9–7.0 mm), so the 0 % profile turned a borderline baseline into a real defect.
+
+**Other things that did not fix it:**
+- `ensure_vertical_shell_thickness` on or off;
+- `bridge_angle` (internal bridges ignore it);
+- `internal_bridge_support_thickness`;
+- lightning, gyroid, cubic and triangles infill;
+- 3 or 4 wall loops with 0 % infill.
+
+**Hollow style.** The closed hollow core is a real void, so infill can't help. It also bridged lengthwise, 166 mm, with any profile. The fix is geometric: closed cores now keep an 8 mm solid plug at every grid intersection (`lightweight.HOLLOW_NODE_PLUG`). That leaves only straight channels, with a worst span of 5.0 mm.
+
+**Lattice style.** Its rim strips and posts leave slots of varying width inside the walls: 0.9 mm on 400×250 and 1.8 mm on 150×150. 12 % crosshatch crosses these slots only every 10–41 mm, and Bambu closes each slot with one bridge line along it. Lattice plates therefore use **30 % grid** under "lean", which crosses any slot within about 3 mm. On the small DoD lattice that costs 62.5 g against 59.5 g for 12 % crosshatch. The alternatives cost more: 3 wall loops 65.6 g, 3 loops + 20 % crosshatch 52.4 g vs 48.4 g on 400×250, solid 57.1 g. PLA props now also use the plate profile; with the process defaults their 15 % grid tops left 6.8 mm floating shells (520×480 lattice).
+
+**New gate.** `verify_slice` parses every Bridge / Floating-vertical-shell line, merging collinear moves into one line, and measures its *unsupported span*. The span is the longest stretch with no extrusion of the layer below, from any tool, within that extrusion's half width plus 0.05 mm. The slice FAILs if any span exceeds `StackParams.max_bridge` (6 mm, the stacking spec's bridge limit, the same one `stack_checks` uses for internal spans). The slice JSON reports the longest line and the worst span per tool. Line length alone can't be the gate: Bambu also labels walls standing on solid infill as "Floating vertical shell" (163 mm on a 100 %-infill plate, 0 mm span). The T1 (PETG) "Bridge" lines are ≤ 2 mm, and its 35 mm "floating" lines are separator walls standing on the plate's top skin (span 0).
+
+**Candidates, full jobs** (PLA / PETG g, model time; gate = no span > 6 mm):
+
+| profile (plates) | DoD gate, worst span | DoD PLA / PETG g, time | adhoc gate, worst span | adhoc PLA / PETG g, time |
+|---|---|---|---|---|
+| old lean (0 %) | FAIL 253 mm | 502.0 / 72.6, 21.7 h | FAIL 245 mm | 749.2 / 129.8, 34.2 h |
+| slicer (15 % grid, defaults) | FAIL 7.0 | 666.9 / 72.6, 26.3 h | FAIL 7.0 | 1005.3 / 129.8, 40.9 h |
+| lean + 15 % grid | FAIL 6.9 | 611.5 / 72.6, 25.4 h | FAIL 6.5 | 924.3 / 129.8, 39.6 h |
+| lean + 20 % grid | PASS 5.1 | 624.4 / 72.6, 26.1 h | PASS 5.1 | 943.5 / 129.8, 40.4 h |
+| lean + 10 % crosshatch | PASS 5.7 | 609.4 / 72.6, 25.3 h | PASS 5.8 | 902.1 / 129.8, 39.1 h |
+| **lean + 12 % crosshatch (new default)** | **PASS 4.7** | **615.1 / 72.6, 25.6 h** | **PASS 4.7** | **912.0 / 129.8, 39.6 h** |
+
+10 % crosshatch passes standard plates with only 0.2–0.3 mm to spare and fails the lattice (6.9 mm), so the default is 12 %. The correct lean profile costs about +113 g PLA and +3.9 h on DoD against the defective one, and saves 52 g and 0.7 h against the slicer defaults. The −167 g of option #1 and the "default (std)" set of section 3 are therefore void. Use the numbers above, and the final job numbers in `out/*-slice.json`.
+
 ## 1. Where the material goes (current `jobs/dod.json`)
 
 The job is one build plate holding 2 stacks × 18 plates: 5.5×4-cell plates (234.5×168) and 1×4 strips (45.5×168). The stacks are 85.8 mm tall, with 34 swaps and 28.1 h of printing. My G-code parse matches Bambu's own totals to 0.1 g.

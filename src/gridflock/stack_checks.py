@@ -85,6 +85,23 @@ def _sep_footprint(lv) -> mf.CrossSection:
     return lv.separator.slice((bb[2] + bb[5]) / 2)
 
 
+def _enclosed_cell(pr: mf.CrossSection, centre, cell: float = 42.0) -> bool:
+    """The free region of the plate projection around ``centre`` is closed by plate material within
+    the grid cell (a cell column, not an opening to the outside). Replaces an earlier "the 3 mm band
+    inside the cell edge is > 50 % plate" heuristic, which the lattice style (1.2 mm ribs between
+    12 mm posts: 34-54 % of the band) failed although its cells are closed."""
+    h = cell / 2 + 10.0
+    big = mf.CrossSection.square((2 * h, 2 * h)).translate((centre[0] - h, centre[1] - h))
+    probe = mf.CrossSection.square((0.2, 0.2)).translate((centre[0] - 0.1, centre[1] - 0.1))
+    for comp in (big - pr).decompose():
+        if area(comp ^ probe) > 1e-9:
+            b = comp.bounds()
+            e = 1e-6
+            return (b[0] >= centre[0] - cell / 2 - e and b[1] >= centre[1] - cell / 2 - e
+                    and b[2] <= centre[0] + cell / 2 + e and b[3] <= centre[1] + cell / 2 + e)
+    return False   # the centre itself is covered
+
+
 def check_stack(st: Stack, plan: StackPlan) -> dict:
     sp = plan.stack_params
     lh = sp.layer_height
@@ -287,10 +304,7 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
                 e = 1e-6
                 surrounded = (pbx[0] <= t.centre[0] - 21 + e and pbx[2] >= t.centre[0] + 21 - e
                               and pbx[1] <= t.centre[1] - 21 + e and pbx[3] >= t.centre[1] + 21 - e)
-                ring = (mf.CrossSection.square((42.0, 42.0)).translate((t.centre[0] - 21, t.centre[1] - 21))
-                        - mf.CrossSection.square((36.0, 36.0)).translate((t.centre[0] - 18, t.centre[1] - 18)))
-                walls = area(ring ^ pr) / max(area(ring), 1e-9)
-                if not (surrounded and walls > 0.5 and area(pr ^ t.keepout) < 1e-6):
+                if not (surrounded and _enclosed_cell(pr, t.centre) and area(pr ^ t.keepout) < 1e-6):
                     per_level.append(i)
             rep.add(10, "tower cell is a free cell column on every level", PASS if not per_level else FAIL,
                     tower_centre=[round(v, 3) for v in t.centre], cell_index=t.cell_index, bad_levels=per_level)

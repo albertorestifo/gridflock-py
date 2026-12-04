@@ -1,0 +1,1 @@
+{"name":"lw-150x150x1","out_dir":"out/lw","params":{"plate_size":[150,150],"bed_size":[256,256],"connector_intersection_puzzle":false,"numbering":false,"segment_strategy":"max","lightweight_style":1},"sets":1,"stack":{}}

@@ -1,0 +1,62 @@
+{
+ "job": "lw150",
+ "small": false,
+ "variant": "lat_solid",
+ "profile": {
+  "sparse_infill_density": "100%",
+  "top_shell_layers": 3,
+  "top_shell_thickness": 0,
+  "ensure_vertical_shell_thickness": "disabled"
+ },
+ "overall": "PASS",
+ "seconds": 14,
+ "plates": [
+  {
+   "grams_pla": 13.82,
+   "grams_petg": 0.0,
+   "time": "32m 24s; total estimated time: 39m 26s",
+   "bridges": {
+    "max_span_mm": 6.0,
+    "bridge": {},
+    "floating": {
+     "T0": {
+      "runs": 1269,
+      "max_len_mm": 142.35,
+      "max_span_mm": 0.3,
+      "over_limit": 0,
+      "worst": [
+       [
+        0.3,
+        142.16,
+        2.6,
+        199.22,
+        54.39,
+        57.05,
+        54.37
+       ],
+       [
+        0.3,
+        142.16,
+        2.6,
+        56.78,
+        201.61,
+        198.95,
+        201.63
+       ],
+       [
+        0.3,
+        142.14,
+        2.6,
+        201.61,
+        199.22,
+        201.63,
+        57.08
+       ]
+      ]
+     }
+    },
+    "ok": true
+   }
+  }
+ ]
+}

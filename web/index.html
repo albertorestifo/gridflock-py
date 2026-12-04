@@ -3,7 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GridFlock configurator</title>
+<title>GridStack: Gridfinity baseplates sized to your drawer</title>
+<meta name="description" content="GridStack makes Gridfinity baseplates that fill your drawer exactly, split to fit a Bambu Lab P2S and stacked so a whole drawer prints in one go. Based on GridFlock by yawkat.">
+<meta name="application-name" content="GridStack">
+<meta property="og:title" content="GridStack">
+<meta property="og:description" content="Gridfinity baseplates sized to your drawer, printed in stacks.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M3 13.5l7 3.5 7-3.5M3 10l7 3.5 7-3.5M10 3l7 3.5-7 3.5-7-3.5z' fill='none' stroke='%231d5fbf' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="css/app.css">
 <script type="importmap">
 {
@@ -19,51 +24,81 @@
 
   <header class="topbar">
     <div class="brand">
-      <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-        <path d="M2.5 2.5h15v15h-15z M7.5 2.5v15 M12.5 2.5v15 M2.5 7.5h15 M2.5 12.5h15" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+        <path d="M3 13.5l7 3.5 7-3.5 M3 10l7 3.5 7-3.5 M10 3l7 3.5-7 3.5-7-3.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
       </svg>
-      <span class="brand-name">GridFlock</span>
-      <span class="brand-sub">baseplate configurator</span>
+      <span class="brand-name">GridStack</span>
+      <span class="brand-sub">Gridfinity baseplates sized to your drawer</span>
     </div>
-
-    <div class="topbar-config">
-      <span class="config-name" id="configName" title="Active configuration">Untitled</span>
-      <details class="menu" id="configMenu">
-        <summary class="btn">Configs
-          <svg viewBox="0 0 10 6" width="9" height="6" aria-hidden="true"><path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
-        </summary>
-        <div class="menu-panel" role="group" aria-label="Saved configurations">
-          <div class="menu-heading">Saved in this browser</div>
-          <ul class="saved-list" id="savedList"></ul>
-          <form class="save-form" id="saveForm">
-            <input type="text" id="saveName" placeholder="Name this config" aria-label="Config name" autocomplete="off" maxlength="60">
-            <button class="btn" type="submit">Save</button>
-          </form>
-          <div class="menu-sep"></div>
-          <button class="menu-item" type="button" id="downloadConfig">Download as JSON</button>
-          <button class="menu-item" type="button" id="uploadConfig">Load from JSON file…</button>
-          <button class="menu-item" type="button" id="resetConfig">Reset all to defaults</button>
-          <input type="file" id="uploadInput" accept="application/json,.json" hidden>
-        </div>
-      </details>
-    </div>
-
-    <div class="topbar-actions">
-      <button class="btn" type="button" id="exportStl" title="One STL per stack and material, zipped">
-        <span class="btn-label">Export STLs (.zip)</span>
-      </button>
-      <button class="btn btn-primary" type="button" id="export3mf" title="All stacks as two-part objects for Bambu Studio">
-        <span class="btn-label">Export 3MF</span>
-      </button>
-    </div>
+    <p class="credit" id="credit">
+      Based on <a href="https://github.com/yawkat/GridFlock" target="_blank" rel="noopener">GridFlock</a> by yawkat
+      <span class="credit-sep" aria-hidden="true">·</span>
+      <a href="https://github.com/albertorestifo/gridflock-py" target="_blank" rel="noopener">Source</a>
+    </p>
   </header>
 
-  <aside class="params" aria-label="Parameters">
-    <div class="presets" id="presets"></div>
-    <form class="param-form" id="paramForm" autocomplete="off" novalidate></form>
-    <div class="hint" id="hint" aria-live="polite">
-      <span class="hint-empty">Hover or focus a parameter to see what it does.</span>
-    </div>
+  <aside class="params" aria-label="Your drawer">
+    <form class="param-form" id="paramForm" autocomplete="off" novalidate>
+      <p class="intro">
+        Enter the inside size of your drawer. GridStack splits the baseplate into pieces that fit
+        the printer and stacks them, so a whole drawer prints in one go.
+      </p>
+
+      <fieldset class="block">
+        <legend>Drawer size</legend>
+        <div class="pair">
+          <div class="field" data-field="width">
+            <label for="f-width">Width</label>
+            <div class="input-unit"><input id="f-width" class="num" type="text" inputmode="decimal" aria-describedby="e-width h-size"><span class="unit">mm</span></div>
+            <p class="field-error" id="e-width" role="alert"></p>
+          </div>
+          <div class="field" data-field="depth">
+            <label for="f-depth">Depth</label>
+            <div class="input-unit"><input id="f-depth" class="num" type="text" inputmode="decimal" aria-describedby="e-depth h-size"><span class="unit">mm</span></div>
+            <p class="field-error" id="e-depth" role="alert"></p>
+          </div>
+        </div>
+        <p class="help" id="h-size">Inside dimensions. Measure at the bottom of the drawer, where the grid will sit, and round down to the nearest half millimetre.</p>
+      </fieldset>
+
+      <fieldset class="block">
+        <legend>Number of drawers</legend>
+        <div class="field" data-field="sets">
+          <div class="stepper">
+            <button type="button" class="step" data-step="-1" aria-label="One drawer fewer">−</button>
+            <input id="f-sets" class="num" type="text" inputmode="numeric" aria-label="Number of drawers" aria-describedby="e-sets h-sets">
+            <button type="button" class="step" data-step="1" aria-label="One drawer more">+</button>
+          </div>
+          <p class="field-error" id="e-sets" role="alert"></p>
+        </div>
+        <p class="help" id="h-sets">How many identical drawers to fill. Everything is printed once per drawer.</p>
+      </fieldset>
+
+      <fieldset class="block" data-field="style">
+        <legend>Plate style</legend>
+        <div class="choices" id="styleChoices" role="radiogroup" aria-label="Plate style">
+          <label class="choice">
+            <input type="radio" name="style" value="standard">
+            <span class="choice-body"><strong>Standard</strong><span>The classic solid Gridfinity baseplate.</span></span>
+          </label>
+          <label class="choice">
+            <input type="radio" name="style" value="lightweight">
+            <span class="choice-body"><strong>Lightweight</strong><span>An open lattice with a lower profile. Less filament, faster to print.</span></span>
+          </label>
+        </div>
+        <p class="field-error" id="e-style" role="alert"></p>
+      </fieldset>
+
+      <p class="form-error" id="formError" role="alert" hidden></p>
+
+      <div class="block fixed-info">
+        <dl>
+          <div><dt>Printer</dt><dd>Bambu Lab P2S <span class="muted">(256 × 256 × 256 mm)</span></dd></div>
+          <div><dt>Materials</dt><dd>PLA plates + PETG separators</dd></div>
+        </dl>
+        <p class="help">Thin PETG sheets are printed between the PLA plates so the stack pulls apart afterwards. In Bambu Studio, filament 1 is the PLA and filament 2 is the PETG.</p>
+      </div>
+    </form>
   </aside>
 
   <main class="viewport" id="viewport" data-mode="layout">
@@ -74,50 +109,30 @@
     <div class="vp-top">
       <div class="tabs" id="viewTabs" role="tablist" aria-label="View"></div>
       <div class="vp-tools">
-        <div class="seg" role="group" aria-label="Projection">
-          <button type="button" data-proj="persp" aria-pressed="true" title="Perspective camera">Persp</button>
-          <button type="button" data-proj="ortho" aria-pressed="false" title="Orthographic camera">Ortho</button>
-        </div>
-        <div class="seg" role="group" aria-label="Standard views">
-          <button type="button" data-dir="top">Top</button>
-          <button type="button" data-dir="front">Front</button>
-          <button type="button" data-dir="side">Side</button>
-          <button type="button" data-dir="iso">Iso</button>
-        </div>
-        <button class="btn" type="button" id="fitBtn" title="Fit to view (F)">Fit</button>
+        <button class="btn" type="button" id="topBtn" title="Look straight down">Top view</button>
+        <button class="btn" type="button" id="resetBtn" title="Back to the 3D view">Reset view</button>
       </div>
     </div>
 
     <div class="vp-bottom">
       <div class="stack-controls" id="stackControls">
-        <label class="slider">
+        <label class="slider" title="Pull the plates apart to see the separators">
           <span class="slider-name">Explode</span>
           <input type="range" id="explode" min="0" max="1" step="0.01" value="0">
-          <output id="explodeOut">off</output>
         </label>
-        <label class="slider">
-          <span class="slider-name">Section</span>
+        <label class="slider" title="Cut the stacks open from the front">
+          <span class="slider-name">Cut open</span>
           <input type="range" id="section" min="0" max="1" step="0.005" value="0">
-          <output id="sectionOut">off</output>
         </label>
-        <div class="seg seg-small" role="group" aria-label="Section axis">
-          <button type="button" data-axis="y" aria-pressed="true" title="Cut from the front">Front</button>
-          <button type="button" data-axis="x" aria-pressed="false" title="Cut from the right side">Side</button>
-        </div>
       </div>
       <div class="legend" id="legend"></div>
     </div>
 
     <div class="tip" id="tip" hidden></div>
-    <div class="vp-message" id="vpMessage" hidden></div>
+    <div class="vp-message" id="vpMessage" role="status" hidden></div>
   </main>
 
-  <aside class="summary" id="summary" aria-label="Print plan"></aside>
-
-  <footer class="statusbar">
-    <span class="status" id="status" role="status"><span class="status-dot"></span><span id="statusText">Loading schema</span></span>
-    <span class="status-right" id="statusRight"></span>
-  </footer>
+  <aside class="summary" id="summary" aria-label="Your print" aria-live="polite"></aside>
 </div>
 
 <script type="module" src="js/main.js"></script>

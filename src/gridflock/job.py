@@ -48,13 +48,32 @@ DEFAULT_OBJECT_SETTINGS = {"brim_type": "no_brim"}
 # Separators: Bambu treats the faces shared with the plates as internal and would fill the separator
 # with 15 % sparse infill; it must be a solid PETG film.
 SEPARATOR_SETTINGS = {"sparse_infill_density": "100%"}
-# Plates "lean": no sparse infill, 3 top layers, no ensure-vertical-shell (-167 g PLA, -4.9 h on DoD;
-# walls unchanged; top skin bridges <= 5.9 mm at the 4-way nodes without the lip).
+# Plates "lean": 12 % crosshatch sparse infill, 3 top layers, no ensure-vertical-shell (docs/material-
+# analysis.md section 0). The earlier 0 % infill left the inside of every rib and edge strip empty and
+# Bambu closed it with bridge lines running ALONG the channel, anchored only at its ends (up to 254 mm).
+# 12 % crosshatch is the least infill that keeps every Bridge / Floating-vertical-shell line within
+# max_bridge (6 mm) of support on standard and hollow plates (verify_slice "bridges"); lattice below.
 PLATE_PROFILES = {
-    "lean": {"sparse_infill_density": "0%", "top_shell_layers": 3, "top_shell_thickness": 0,
-             "ensure_vertical_shell_thickness": "disabled"},
+    "lean": {"sparse_infill_density": "12%", "sparse_infill_pattern": "crosshatch", "top_shell_layers": 3,
+             "top_shell_thickness": 0, "ensure_vertical_shell_thickness": "disabled"},
     "slicer": {},
 }
+# Lattice plates under "lean" use 30 % grid instead: their rim strips and posts leave slots of
+# varying width (0.9-1.8 mm inside the walls, 150x150 / 400x250) that 12 % crosshatch crosses only
+# every 10-40 mm (Bambu closes them with one bridge line along the slot). 30 % grid crosses any slot
+# within ~3 mm; cheaper than 3 wall loops + 20 % crosshatch or solid (analysis/bridges/results).
+LATTICE_LEAN_EXTRA = {"sparse_infill_density": "30%", "sparse_infill_pattern": "grid"}
+
+
+def plate_settings(plan: StackPlan) -> dict:
+    """Per-part settings of the "plates" (and PLA "props") parts for the plan's plate_print_profile."""
+    prof = plan.stack_params.plate_print_profile
+    if prof not in PLATE_PROFILES:
+        raise ValueError(f"plate_print_profile must be one of {sorted(PLATE_PROFILES)}, not {prof!r}")
+    out = dict(PLATE_PROFILES[prof])
+    if prof == "lean" and getattr(plan.params, "lightweight_style", 0) == 1:
+        out.update(LATTICE_LEAN_EXTRA)
+    return out
 
 
 def _part(name, man, filament, settings=None):
@@ -64,17 +83,17 @@ def _part(name, man, filament, settings=None):
 
 def stack_objects(plan: StackPlan, object_settings=None) -> list:
     objs = []
-    prof = plan.stack_params.plate_print_profile
-    if prof not in PLATE_PROFILES:
-        raise ValueError(f"plate_print_profile must be one of {sorted(PLATE_PROFILES)}, not {prof!r}")
+    plate_set = plate_settings(plan)
     for st in plan.stacks:
-        parts = [_part("plates", st.part("plates"), 1, PLATE_PROFILES[prof])]
+        parts = [_part("plates", st.part("plates"), 1, plate_set)]
         sep = st.part("separator")
         if sep is not None:
             parts.append(_part("separators", sep, 2, SEPARATOR_SETTINGS))
         props = st.part("props")
         if props is not None:
-            parts.append(_part("props", props, 1))
+            # PLA props are printed like the plates: with process defaults their 15 % grid top left
+            # 6.8 mm floating shells (520x480 lattice)
+            parts.append(_part("props", props, 1, plate_set))
         objs.append(ex.StackObject(st.name, parts, settings=dict(object_settings or DEFAULT_OBJECT_SETTINGS),
                                    absolute_xy=True))  # vertices are bed coordinates of its build plate
     return objs
@@ -166,6 +185,161 @@ def analyse_gcode(path) -> dict:
             "toolchanges": toolchanges, "header": header}
 
 
+# ---------------------------------------------------------------------------- bridge gate
+BRIDGE_FEATURES = ("Bridge", "Internal Bridge")
+FLOATING_FEATURES = ("Floating vertical shell",)
+_NOT_SUPPORT = ("Prime tower", "Wipe tower", "Custom", "Flush", "Undefined", "Skirt", "Brim")
+
+
+def _unsupported_span(run, prev, step=0.1, tol=0.05) -> float:
+    """Longest stretch (mm) of the straight line run[2:6] with no extrusion of the layer below
+    within that extrusion's half width (+ tol). prev = (x0, y0, x1, y1, halfwidth) arrays."""
+    x0, y0, x1, y1 = run[2:6]
+    L = math.hypot(x1 - x0, y1 - y0)
+    if prev is None or len(prev[0]) == 0:
+        return L
+    n = max(2, int(math.ceil(L / step)) + 1)
+    t = np.linspace(0.0, 1.0, n)
+    px, py = x0 + t * (x1 - x0), y0 + t * (y1 - y0)
+    ax, ay, bx, by, hw = prev
+    lo_x, hi_x, lo_y, hi_y = min(x0, x1) - 1, max(x0, x1) + 1, min(y0, y1) - 1, max(y0, y1) + 1
+    sel = ((np.maximum(ax, bx) >= lo_x) & (np.minimum(ax, bx) <= hi_x)
+           & (np.maximum(ay, by) >= lo_y) & (np.minimum(ay, by) <= hi_y))
+    ax, ay, bx, by, hw = ax[sel], ay[sel], bx[sel], by[sel], hw[sel]
+    sup = np.zeros(n, dtype=bool)
+    if len(ax):
+        dx, dy = bx - ax, by - ay
+        dd = np.maximum(dx * dx + dy * dy, 1e-12)
+        chunk = max(1, int(4e6 // len(ax)))
+        for i in range(0, n, chunk):
+            qx, qy = px[i:i + chunk, None], py[i:i + chunk, None]
+            u = np.clip(((qx - ax) * dx + (qy - ay) * dy) / dd, 0.0, 1.0)
+            d2 = (qx - ax - u * dx) ** 2 + (qy - ay - u * dy) ** 2
+            sup[i:i + chunk] = (d2 <= (hw + tol) ** 2).any(axis=1)
+    if sup.all():
+        return 0.0
+    # longest run of False
+    s = np.concatenate(([True], sup, [True])).astype(np.int8)
+    d = np.diff(s)
+    starts, ends = np.where(d == -1)[0], np.where(d == 1)[0]
+    return float((ends - starts).max() * L / (n - 1))
+
+
+def bridge_stats(path, threshold: float = 6.0, top: int = 5, angle_tol_deg: float = 5.0) -> dict:
+    """Unsupported lines in a Bambu G-code: Bridge and Floating-vertical-shell extrusion runs.
+
+    A run is a chain of consecutive extruding moves of one feature (and tool) whose direction changes
+    by less than ``angle_tol_deg``: collinear pieces count as one line, the zig-zag connector between
+    two bridge lines ends it. Bambu's labels alone do not mean "unsupported" (a wall above solid infill
+    is a "Floating vertical shell"; an internal bridge over sparse infill is a long "Bridge" resting on
+    the grid), so every run longer than ``threshold`` is checked against the extrusions of the layer
+    below (any feature but tower/flush, any tool): its *span* is the longest stretch with nothing under
+    it. Returns {kind ("bridge" | "floating"): {tool: {"runs", "max_mm" (longest line), "max_span_mm",
+    "over" (runs with span > threshold), "top" ([span, len, z, x0, y0, x1, y1], longest spans)}}}."""
+    cos_tol = math.cos(math.radians(angle_tol_deg))
+    kinds = {f: "bridge" for f in BRIDGE_FEATURES}
+    kinds.update({f: "floating" for f in FLOATING_FEATURES})
+    stats: dict = {}
+    tool, z, feat, kind, width = 0, 0.0, None, None, 0.4
+    x = y = None
+    run = None   # [length, z, x0, y0, x1, y1, ux, uy, tool, kind]
+    cur: list = []           # this layer's support segments (x0, y0, x1, y1, halfwidth)
+    prev_raw: list = []
+    prev_arr = None
+
+    def prev():
+        nonlocal prev_arr
+        if prev_arr is None:
+            a = np.array(prev_raw, dtype=float).reshape(-1, 5)
+            prev_arr = tuple(a[:, i] for i in range(5))
+        return prev_arr
+
+    def close():
+        nonlocal run
+        if run is None:
+            return
+        L = run[0]
+        s = stats.setdefault(run[9], {}).setdefault(run[8], {"runs": 0, "max_mm": 0.0, "max_span_mm": 0.0,
+                                                              "over": 0, "top": []})
+        s["runs"] += 1
+        s["max_mm"] = max(s["max_mm"], round(L, 2))
+        if L > threshold:
+            span = _unsupported_span(run, prev())
+            s["max_span_mm"] = max(s["max_span_mm"], round(span, 2))
+            if span > threshold:
+                s["over"] += 1
+            s["top"].append([round(span, 2), round(L, 2), round(run[1], 3), *[round(v, 2) for v in run[2:6]]])
+            if len(s["top"]) > 8 * top:
+                s["top"] = sorted(s["top"], reverse=True)[:top]
+        else:
+            s["max_span_mm"] = max(s["max_span_mm"], 0.0)
+        run = None
+
+    for line in open(path, encoding="utf-8", errors="replace"):
+        if line.startswith(";"):
+            if line.startswith("; FEATURE:"):
+                close()
+                feat = line[10:].strip()
+                kind = kinds.get(feat)
+            elif line.startswith("; LINE_WIDTH:"):
+                width = float(line.split(":", 1)[1])
+            elif line.startswith("; Z_HEIGHT:"):
+                close()
+                z = float(line.split(":", 1)[1])
+                prev_raw, cur, prev_arr = cur, [], None
+            continue
+        if line[0] == "T":
+            m = re.match(r"^T(\d+)\b", line)
+            if m and int(m.group(1)) < 1000:
+                close()
+                tool = int(m.group(1))
+            continue
+        if not line.startswith(("G1 ", "G0 ", "G2 ", "G3 ")):
+            continue
+        code = line.split(";", 1)[0]
+        d = dict((k, float(v)) for k, v in re.findall(r"([XYEIJ])(-?[\d.]+)", code))
+        nx, ny = d.get("X", x), d.get("Y", y)
+        e = d.get("E", 0.0)
+        moved = x is not None and nx is not None and (nx != x or ny != y)
+        is_arc = code.startswith(("G2", "G3"))
+        if e > 0 and moved and feat not in _NOT_SUPPORT:
+            cur.append((x, y, nx, ny, width / 2))   # arcs (only z-hops here) approximated by chords
+        if kind and e > 0 and moved and not is_arc:
+            dx, dy = nx - x, ny - y
+            L = math.hypot(dx, dy)
+            ux, uy = dx / L, dy / L
+            if run is not None and run[9] == kind and run[8] == tool and ux * run[6] + uy * run[7] >= cos_tol:
+                run[0] += L
+                run[4], run[5] = nx, ny
+            else:
+                close()
+                run = [L, z, x, y, nx, ny, ux, uy, tool, kind]
+        elif moved or e < 0:
+            close()   # travel, wipe, retraction or another feature's extrusion ends the line
+        x, y = nx, ny
+    close()
+    for per_tool in stats.values():
+        for s in per_tool.values():
+            s["top"] = sorted(s["top"], reverse=True)[:top]
+    return stats
+
+
+def bridge_summary(gcode, max_span: float) -> dict:
+    """Bridge gate of one plate: ok = no Bridge / Floating-vertical-shell line has an unsupported
+    span longer than ``max_span`` (StackParams.max_bridge)."""
+    st = bridge_stats(gcode, max_span)
+    out = {"max_span_mm": max_span}
+    ok = True
+    for kind in ("bridge", "floating"):
+        per_tool = st.get(kind, {})
+        out[kind] = {f"T{t}": {"runs": s["runs"], "max_len_mm": s["max_mm"], "max_span_mm": s["max_span_mm"],
+                               "over_limit": s["over"], "worst": s["top"][:3]}
+                     for t, s in sorted(per_tool.items())}
+        ok &= all(s["over"] == 0 for s in per_tool.values())
+    out["ok"] = ok
+    return out
+
+
 def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None) -> dict:
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -234,12 +408,14 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None)
             "separator_fill_ratio": (None if sep_vol <= 0 else   # plate without separators (1-plate stacks)
                                      round(a["object_filament_mm3"].get(1, 0.0) / sep_vol, 4)),
             "plate_features": a["features_by_tool"].get(0, {}),
+            "bridges": bridge_summary(g, plan.stack_params.max_bridge),
         })
     ok = res["returncode"] == 0 and all(
         p.get("gcode") and p["n_wrong"] == 0 and not p["layers_with_mixed_tools"] and not p["layers_outside_bands"]
         and p["toolchanges"] == p["expected_toolchanges"] and p["tower_within_keepout_minus_clearance"] is not False
         and (p.get("separator_fill_ratio") is None or p["separator_fill_ratio"] >= 0.88)
         and abs((p["max_object_z"] or 0) - p["expected_height"]) < lh / 2
+        and p["bridges"]["ok"]   # no Bridge / floating-shell line > max_bridge without support below
         for p in res["plates"])
     res["overall"] = "PASS" if ok else "FAIL"
     return res

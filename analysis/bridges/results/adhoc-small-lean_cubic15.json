@@ -1,0 +1,106 @@
+{
+ "job": "adhoc",
+ "small": true,
+ "variant": "lean_cubic15",
+ "profile": {
+  "sparse_infill_density": "15%",
+  "top_shell_layers": 3,
+  "top_shell_thickness": 0,
+  "ensure_vertical_shell_thickness": "disabled",
+  "sparse_infill_pattern": "cubic"
+ },
+ "overall": "PASS",
+ "seconds": 8,
+ "plates": [
+  {
+   "grams_pla": 79.05,
+   "grams_petg": 5.86,
+   "time": "3h 14m 34s; total estimated time: 3h 21m 36s",
+   "bridges": {
+    "max_span_mm": 6.0,
+    "bridge": {
+     "T0": {
+      "runs": 10798,
+      "max_len_mm": 41.69,
+      "max_span_mm": 7.76,
+      "over_limit": 117,
+      "worst": [
+       [
+        7.76,
+        12.03,
+        13.4,
+        125.44,
+        88.08,
+        122.32,
+        76.46
+       ],
+       [
+        7.69,
+        13.48,
+        13.4,
+        122.32,
+        74.72,
+        125.81,
+        87.74
+       ],
+       [
+        7.66,
+        9.46,
+        13.4,
+        80.23,
+        124.69,
+        82.68,
+        133.82
+       ]
+      ]
+     }
+    },
+    "floating": {
+     "T0": {
+      "runs": 2878,
+      "max_len_mm": 244.42,
+      "max_span_mm": 7.9,
+      "over_limit": 139,
+      "worst": [
+       [
+        7.9,
+        244.42,
+        3.6,
+        215.5,
+        250.46,
+        215.53,
+        6.04
+       ],
+       [
+        7.9,
+        34.49,
+        18.0,
+        122.28,
+        40.45,
+        122.31,
+        5.97
+       ],
+       [
+        7.9,
+        34.49,
+        18.0,
+        85.05,
+        42.78,
+        119.53,
+        42.81
+       ]
+      ]
+     },
+     "T1": {
+      "runs": 1694,
+      "max_len_mm": 3.09,
+      "max_span_mm": 0.0,
+      "over_limit": 0,
+      "worst": []
+     }
+    },
+    "ok": false
+   }
+  }
+ ]
+}

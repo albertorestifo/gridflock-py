@@ -1,19 +1,20 @@
-"""Web configurator backend: the real GridFlock engine behind the web/ front-end.
+"""GridStack web backend: the GridFlock engine behind the web/ front-end.
 
     uv run gridflock-web [--host 127.0.0.1] [--port 8765] [--no-warm]
 
-API (contract documented in web/mock_server.py and web/js/api.js):
+API (the front-end client is web/js/api.js):
 
-    GET  /api/schema                              parameter groups + presets
-    POST /api/plan    {config}                    print plan (StackPlan.summary + check_plan)
+    GET  /api/schema                              the user-facing fields (ranges, defaults), printer, materials
+    POST /api/plan    {config}                    print plan in plain terms (build plates, stacks, problems)
     POST /api/mesh    {config, view:"layout"}     GLB, one set of segments in drawer coords
     POST /api/mesh    {config, view:"plate", plate:i}   GLB, every stack of build plate i in bed coords
     POST /api/mesh    {config, view:"stack", stack:i}   GLB, one stack (isolated) at its bed position
     POST /api/export  {config, format:"3mf"|"stl-zip"}  same code path as gridflock-stack (job.py)
 
-Errors: 422 {error, field?}. `config` is flat: Params fields + StackParams fields (+ sets);
-`bed_size` feeds both. Options the port does not implement are not in the schema and are
-forced off (connector_intersection_puzzle, numbering).
+`config` has four keys: width, depth (drawer inner size, mm), sets (drawers) and style
+("standard" | "lightweight"). Missing keys take their defaults, any other key is ignored. Every
+engine parameter is filled in here exactly as a jobs/dod.json-style job would (to_engine), so an
+export equals `gridflock-stack` for the same four values. Errors: 422 {error, field?}.
 """
 from __future__ import annotations
 
@@ -22,13 +23,11 @@ import hashlib
 import io
 import json
 import math
-import re
 import tempfile
 import threading
 import time
 import zipfile
 from collections import OrderedDict
-from dataclasses import fields
 from pathlib import Path
 
 import numpy as np
@@ -38,7 +37,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import job
+from . import geometry, job, stacking
 from .export3mf import write_part_stls
 from .params import Params
 from .stack_checks import check_plan
@@ -46,14 +45,13 @@ from .stacking import StackParams, StackPlan, apply_m, mesh_arrays, plan_stacks
 
 ROOT = Path(__file__).resolve().parents[2]
 WEB_DIR = ROOT / "web"
-JOBS_DIR = ROOT / "jobs"
 
-P_FIELDS = {f.name: f for f in fields(Params)}
-S_FIELDS = {f.name: f for f in fields(StackParams)}
-FORCED = {"connector_intersection_puzzle": False, "numbering": False}
-BOTH = {"bed_size"}                      # fed to Params and StackParams
-ZERO_IS_NONE = {"tip_slice", "tower_depth"}  # StackParams None-able fields: 0 in the UI = auto
-INT_VEC = {"y_row_count_first"}
+BED = [256, 256]                         # Bambu Lab P2S
+PRINTER = {"name": "Bambu Lab P2S", "bed": [256, 256, 256]}
+MATERIALS = {"plates": "PLA", "separators": "PETG"}
+STYLES = {"standard": {}, "lightweight": {"lightweight_style": 1}}
+# Public-server budget: baseplate area per request (drawer area x drawers). 4 m2 exports in ~10 s.
+MAX_TOTAL_AREA = 4_000_000  # mm2
 
 
 class ApiError(Exception):
@@ -63,310 +61,86 @@ class ApiError(Exception):
 
 
 # ============================================================================ schema
-def _default(name):
-    if name in ("bed_size",):
-        return [256, 256]                # P2S bed (StackParams default); Params' upstream 250x220 is arbitrary
-    f = P_FIELDS.get(name) or S_FIELDS[name]
-    v = f.default
-    if name in ZERO_IS_NONE and v is None:
-        return 0
-    return list(v) if isinstance(v, tuple) else v
-
-
-def _p(name, help, type=None, **kw):
-    f = P_FIELDS.get(name) or S_FIELDS.get(name)
-    assert f is not None, name
-    d = _default(name)
-    if type is None:
-        if isinstance(d, bool):
-            type = "bool"
-        elif isinstance(d, list):
-            type = "vec2" if len(d) == 2 else "vec4"
-        elif f.type == "int":
-            type = "int"
-        else:
-            type = "number"
-    out = {"name": name, "type": type, "default": d, "help": help}
-    if type == "enum":
-        kw["options"] = [{"value": v, "label": l} for v, l in kw.pop("options")]
-    out.update(kw)
-    return out
-
-
-NESW = ["N", "E", "S", "W"]
-MM = {"unit": "mm"}
-
-GROUPS = [
-    ("Drawer & printer", [
-        _p("plate_size", "Inner width (X) and depth (Y) of the drawer: the whole baseplate, before splitting into "
-           "printable segments.", min=42, max=2000, step=1, labels=["X", "Y"], label="Drawer size", **MM),
-        _p("bed_size", "Printable bed area. Segments are never larger than this, and every stack is centred on it "
-           "(also used as the stack bed for the 3MF).", min=60, max=600, step=1, labels=["X", "Y"], **MM),
-        _p("segment_strategy", "upstream: GridFlock's own x/y split algorithms (rows staggered). max: segments "
-           "as large as the bed allows on both axes, no stagger, the remainder in one strip per axis.",
-           type="enum", options=[("upstream", "Upstream (staggered)"), ("max", "Max (biggest that fit)")]),
-        _p("optimize_segments", "max strategy only: search every split of the drawer for the fewest build plates, "
-           "then fewest over-tall stacks, then the biggest pieces, then fewest segments/stacks (see Split search in the plan). Off: greedy biggest-first split.",
-           label="Optimize split"),
-        _p("segment_plan_x", "max strategy only: explicit cells per segment along X, e.g. 6, 1 (must add up to the "
-           "drawer's cells, a half cell counts as 1). Empty = automatic.", type="list", label="Split X (cells)",
-           min=1, max=50, step=1),
-        _p("segment_plan_y", "As Split X, along Y, e.g. 4, 4, 4. Empty = automatic.", type="list",
-           label="Split Y (cells)", min=1, max=50, step=1),
-        _p("segment_bed_margin", "max strategy only: mm kept free on the bed on each axis "
-           "(bed size minus this is usable).", min=0, max=50, step=0.5, **MM),
-        _p("alignment", "Where the plate sits in the drawer when it is not a whole number of cells: "
-           "0 = left/front, 0.5 = centred, 1 = right/back. Decides how padding is split between opposite edges.",
-           min=0, max=1, step=0.05, labels=["X", "Y"]),
-        _p("edge_adjust", "Extra padding (positive) or less padding (negative) on the north, east, south and "
-           "west edge, e.g. to compensate for a drawer that is not square.", min=-20, max=20, step=0.5,
-           labels=NESW, **MM),
-    ]),
-    ("Fillers", [
-        _p("filler_x", "How the partial cell along X is filled. None: padding only. Integer fraction: "
-           "add cells of 1/n size. Dynamic: one cell of whatever size remains (if above the minimum).",
-           type="enum", options=[(0, "None"), (1, "Integer fraction"), (2, "Dynamic")]),
-        _p("filler_y", "As filler X, along Y.", type="enum",
-           options=[(0, "None"), (1, "Integer fraction"), (2, "Dynamic")]),
-        _p("filler_fraction", "Integer fraction filler: n for 1/n-size cells (2 = half cells).",
-           min=1, max=8, step=1, labels=["X", "Y"]),
-        _p("filler_minimum_size", "Dynamic filler: smallest partial cell worth adding; below it the last "
-           "full cell is enlarged instead.", min=0, max=42, step=1, labels=["X", "Y"], **MM),
-    ]),
-    ("Plate style", [
-        _p("lightweight_style", "Standard: the upstream baseplate. Lattice: posts at every grid intersection "
-           "joined by thin ribs, a solid rim and open-frame padding; low profile (top 3.0 mm by default).",
-           type="enum", options=[(0, "Standard"), (1, "Lattice")]),
-        _p("lattice_post", "Lattice: square post side at every grid intersection (must exceed 8 mm; straight "
-           "contact per side = post/2 - 4).", min=8.1, max=30, step=0.5, **MM),
-        _p("lattice_rib", "Lattice: width of the ribs along every grid line.", min=0.4, max=6, step=0.1, **MM),
-        _p("lattice_rim", "Lattice: width of the solid band kept along the segment's grid outline.",
-           min=0, max=10, step=0.5, **MM),
-        _p("plate_top", "Absolute plate top in mm above the profile bottom. 0 = off (upstream 4.65 mm; lattice "
-           "3.0). Never cuts below 2.5 mm, the end of the band that locates the bins.",
-           min=0, max=4.65, step=0.05, **MM),
-        _p("hollow", "Leave only a thin wall around the Gridfinity profile (upstream hollow mode). "
-           "Removes the bottom lip; cannot be combined with a solid base.", label="Hollow"),
-        _p("hollow_wall", "Hollow: wall thickness around the profile.", min=0.4, max=3, step=0.1, **MM),
-        _p("hollow_bottom_skin", "Hollow: start the hollow core this far above the bottom (closed floor). "
-           "Stacked printing forces 0.4 mm so the next plate has something to rest on.",
-           min=0, max=1, step=0.1, **MM),
-        _p("remove_bottom_lip", "Remove the small lip at the bottom of the profile (implied by hollow and lattice). "
-           "On by default for segment strategy max (stacked jobs): saves ~22 g / 1.9 h on the 280x504 job with "
-           "the same bin fit; send false to keep it.", label="Remove bottom lip"),
-        _p("open_frame_padding", "Open-frame padding: hollow out the solid padding strips, leaving a frame "
-           "(upstream hollow_padding = 1). Lattice forces it on."),
-        _p("plate_corner_radius", "Radius of the plate's outer corners.", min=0, max=20, step=0.5, **MM),
-        _p("bottom_chamfer", "Chamfer on the bottom outer edge of the plate, per side (N, E, S, W). "
-           "Only on sides without a neighbouring segment.", min=0, max=5, step=0.1, labels=NESW, **MM),
-        _p("top_chamfer", "Chamfer on the top outer edge of the plate, per side (N, E, S, W).",
-           min=0, max=5, step=0.1, labels=NESW, **MM),
-        _p("solid_base", "Solid layer added under the whole plate. 0 = none (cells open to the drawer floor).",
-           min=0, max=10, step=0.2, **MM),
-    ]),
-    ("Stacking", [
-        _p("sets", "Copies of the whole plate to print (e.g. one per drawer). Multiplies every segment count.",
-           min=1, max=50, step=1),
-        _p("separator_layers", "PETG layers printed between two PLA plates (Bambu's PLA/PETG mutual-support "
-           "guidance: 3 interface layers).", min=1, max=10, step=1),
-        _p("separator_layers_bridge", "Separator layers where the separator bridges an open span of the "
-           "plate below.", min=1, max=10, step=1),
-        _p("layer_height", "Layer height the stack is sliced at. Plate height is rounded to it (tip slice) and "
-           "sets the separator thickness.", min=0.08, max=0.32, step=0.04, **MM),
-        _p("first_layer_height", "First layer height of the process (must be a multiple of the layer height).",
-           min=0.08, max=0.4, step=0.04, **MM),
-        _p("max_height", "Build height limit: stacks are split so they stay below it.",
-           min=10, max=600, step=1, **MM),
-        _p("max_plates_per_stack", "Cap on plates per stack. 0 = only limited by the height limit.",
-           min=0, max=200, step=1),
-        _p("group", "by_size: one stack (or more, see caps) per segment size. all: mix every size in one plan.",
-           type="enum", options=[("by_size", "By segment size"), ("all", "All together")]),
-        _p("stack_spacing", "Minimum gap between stacks that share a build plate.", min=0, max=50, step=0.5, **MM),
-        _p("plate_print_profile", "Slicer settings written on the plates part. lean: no sparse infill, 3 top "
-           "layers, no ensure-vertical-shell (sliced and checked: -167 g PLA, -4.9 h on the 280x504 job, walls "
-           "unchanged). slicer: the process defaults (15 % infill). Separators are always printed solid.",
-           type="enum", options=[("lean", "Lean (verified)"), ("slicer", "Slicer defaults")]),
-        _p("flush_pla_to_petg", "Purge volume when switching from the plate filament to the separator filament "
-           "(Bambu's rule for support filaments: 230).", min=0, max=1500, step=10, unit="mm³"),
-        _p("flush_petg_to_pla", "Purge volume when switching back from the separator to the plate filament "
-           "(Bambu's rule: at least 700). Lower values risk PETG contaminating the plate's first layer.",
-           min=0, max=1500, step=10, unit="mm³"),
-        _p("max_stack_aspect", "Stability limit: stack height divided by its smallest footprint side. PLA/PETG "
-           "interfaces barely bond, so a tall thin stack only stays together by friction. A stack above the "
-           "limit is split into shorter side-by-side stacks when that needs no extra build plate; otherwise "
-           "it stays and a warning names it. 0 = no limit.", min=0, max=20, step=0.5),
-        _p("first_plate_upright", "Print the bed plate upright (ribs on the bed) instead of flipped like the "
-           "others. Escape hatch for poor bed adhesion.", label="First plate upright"),
-        _p("separator_material", "Separator filament (filament 2). Informational: the 3MF uses PETG Basic.",
-           type="enum", options=[("petg", "PETG"), ("support_pla", "Support for PLA")]),
-        _p("reserve_tower_cell", "Reserve a free cell column through the stack for the prime tower; otherwise it "
-           "goes beside the stack.", label="Prime tower in a cell"),
-        _p("tower_near", "Preferred corner for the prime tower cell.", type="enum",
-           options=[("rear_left", "Rear left"), ("rear_right", "Rear right"), ("front_left", "Front left"),
-                    ("front_right", "Front right"), ("center", "Centre")]),
-        _p("tower_width", "Prime tower width (Bambu prime_tower_width, global for the project).",
-           min=10, max=60, step=1, **MM),
-        _p("tower_depth", "Prime tower depth as computed by the slicer. 0 = assume square.",
-           min=0, max=60, step=1, **MM),
-        _p("tower_brim", "Prime tower brim width.", min=0, max=10, step=0.5, **MM),
-        _p("tower_clearance", "Clearance between the tower (incl. brim) and the plates.",
-           min=0, max=10, step=0.5, **MM),
-        _p("tower_outside_margin", "Tower beside the stack: minimum distance to the stack and the bed edge.",
-           min=0, max=30, step=0.5, **MM),
-    ]),
-    ("Advanced", [
-        _p("separator_margin", "Separator overlap beyond the area that needs support.", min=0, max=3, step=0.1, **MM),
-        _p("overhang_angle", "Overhang threshold, degrees from vertical: steeper down-facing faces need a separator.",
-           min=20, max=80, step=1, unit="°"),
-        _p("max_bridge", "Longest open span a separator may bridge.", min=0, max=30, step=0.5, **MM),
-        _p("max_cantilever", "Longest unsupported separator cantilever.", min=0, max=10, step=0.5, **MM),
-        _p("prop_clearance", "Gap between props and plates.", min=0, max=3, step=0.1, **MM),
-        _p("prop_min_width", "Narrowest prop printed.", min=1, max=10, step=0.5, **MM),
-        _p("tip_slice", "Slice taken off the profile tip so the plate height is a whole number of layers. "
-           "0 = auto (smallest slice of at least the minimum edge land).", min=0, max=2, step=0.05, **MM),
-        _p("min_edge_land", "Minimum flat land the auto tip slice leaves on top of the profile ridges.",
-           min=0, max=2, step=0.05, **MM),
-        _p("bed_margin", "Stack footprint must stay this far inside the bed edge.", min=0, max=20, step=0.25,
-           label="Stack bed margin", **MM),
-        _p("min_bed_contact", "First-layer contact area below which a warning is raised.",
-           min=0, max=50000, step=100, unit="mm²"),
-        _p("density_pla", "Density of the plate material (weight estimate).", min=0.8, max=2, step=0.01,
-           unit="g/cm³", label="PLA density"),
-        _p("density_petg", "Density of the separator material (weight estimate).", min=0.8, max=2, step=0.01,
-           unit="g/cm³", label="PETG density"),
-        _p("x_segment_algorithm", "upstream strategy: X split algorithm. Ideal: as even as possible. "
-           "Incremental: fill the bed column by column.", type="enum",
-           options=[(0, "Ideal"), (1, "Incremental")]),
-        _p("x_column_count_first", "upstream incremental X split: cells in the first column (0 = auto).",
-           min=0, max=50, step=1),
-        _p("y_row_count_first", "upstream Y split: cells in the first row of even/odd columns (0 = auto).",
-           min=0, max=50, step=1),
-        _p("separate_edge_padding", "Print edge padding as separate strips instead of attaching it to the "
-           "outer segments."),
-        _p("top_slice", "Upstream top slice: mm removed from the top of the profile (plate_top generalises it).",
-           min=0, max=2, step=0.05, **MM),
-        _p("fn", "Segments per full circle for every curve (upstream hard-codes 40). Higher is smoother and slower.",
-           min=8, max=128, step=4, label="Curve resolution ($fn)"),
-    ]),
+FIELDS = [
+    {"name": "width", "label": "Drawer width", "type": "number", "unit": "mm", "min": 42, "max": 1000,
+     "step": 0.5, "default": 280,
+     "help": "Inside width of the drawer, left to right. Measure at the bottom, where the grid will sit."},
+    {"name": "depth", "label": "Drawer depth", "type": "number", "unit": "mm", "min": 42, "max": 1000,
+     "step": 0.5, "default": 504,
+     "help": "Inside depth of the drawer, front to back."},
+    {"name": "sets", "label": "Number of drawers", "type": "int", "min": 1, "max": 12, "step": 1, "default": 1,
+     "help": "How many identical drawers to fill. Everything is printed once per drawer."},
+    {"name": "style", "label": "Plate style", "type": "enum", "default": "standard",
+     "options": [{"value": "standard", "label": "Standard",
+                  "help": "The classic solid Gridfinity baseplate."},
+                 {"value": "lightweight", "label": "Lightweight",
+                  "help": "An open lattice with a lower profile. Uses less filament and prints faster."}],
+     "help": "Both styles hold Gridfinity bins the same way."},
 ]
-
-SCHEMA_PARAMS = {p["name"]: p for _, ps in GROUPS for p in ps}
-assert not (set(FORCED) & set(SCHEMA_PARAMS))
-
-
-def _job_preset(name, path):
-    cfg = json.loads(Path(path).read_text())
-    out = {k: v for k, v in cfg.get("params", {}).items() if k not in FORCED}
-    out.update(cfg.get("stack", {}))
-    if "sets" in cfg:
-        out["sets"] = cfg["sets"]
-    unknown = sorted(set(out) - set(SCHEMA_PARAMS))
-    if unknown:
-        raise RuntimeError(f"preset {path} uses parameters not in the schema: {unknown}")
-    return {"name": name, "config": out, "source": str(Path(path).relative_to(ROOT)), "job": cfg.get("name")}
-
-
-def _aggressive(preset: dict) -> dict:
-    """docs/material-analysis.md "aggressive" set: 2 separator layers, 0.2 mm margin, flush 150/450.
-    Sliced and checked, but NOT printed: 2-layer films may pinhole, the flush is below Bambu's rule."""
-    cfg = dict(preset["config"])
-    cfg.update({"separator_layers": 2, "separator_layers_bridge": 2, "separator_margin": 0.2,
-                "flush_pla_to_petg": 150, "flush_petg_to_pla": 450})
-    return {**preset, "config": cfg, "job": None, "untested": True,
-            "note": "untested: print a one-interface test first"}
-
-
-def build_schema() -> dict:
-    presets = [
-        _job_preset("My drawer (280×504, P2S, 6 sets)", JOBS_DIR / "dod.json"),
-        _job_preset("Lightweight lattice drawer", JOBS_DIR / "dod-lattice.json"),
-        {"name": "Single 4×4 test plate",
-         "config": {"plate_size": [168, 168], "bed_size": [256, 256], "segment_strategy": "max", "sets": 1}},
-        _aggressive(_job_preset("Aggressive savings (untested: print a one-interface test first)",
-                                JOBS_DIR / "dod.json")),
-    ]
-    return {"groups": [{"name": g, "params": ps} for g, ps in GROUPS], "presets": presets}
-
-
-SCHEMA = build_schema()
+FIELD = {f["name"]: f for f in FIELDS}
+SCHEMA = {"fields": FIELDS, "printer": PRINTER, "materials": MATERIALS}
 
 
 # ============================================================================ config -> engine
-def _num(v, p, integer=False):
-    name = p["name"]
+def _num(v, f):
+    name, integer = f["name"], f["type"] == "int"
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-        raise ApiError("Expected a number", name)
+        raise ApiError("Enter a number", name)
     if integer and float(v) != int(v):
-        raise ApiError("Expected a whole number", name)
-    if p.get("min") is not None and v < p["min"]:
-        raise ApiError(f"Must be at least {p['min']:g}", name)
-    if p.get("max") is not None and v > p["max"]:
-        raise ApiError(f"Must be at most {p['max']:g}", name)
-    return int(v) if integer else float(v)  # 1000 and 1000.0 must hash alike (cache key)
+        raise ApiError("Enter a whole number", name)
+    unit = f" {f['unit']}" if f.get("unit") else ""
+    if v < f["min"]:
+        raise ApiError(f"Must be at least {f['min']:g}{unit}", name)
+    if v > f["max"]:
+        raise ApiError(f"Must be at most {f['max']:g}{unit}", name)
+    # 280 and 280.0 must hash alike (cache key) and reach the engine like a job JSON's 280
+    return int(v) if float(v) == int(v) else float(v)
 
 
 def normalize(raw) -> dict:
-    """Schema defaults + raw values, type-checked and range-checked. Unknown keys are ignored."""
+    """The four user-facing values, type- and range-checked. Missing = default; other keys are ignored."""
     if not isinstance(raw, dict):
         raise ApiError("config must be an object", status=400)
     cfg = {}
-    raw = dict(raw)
-    # stacked ("max") jobs remove the bottom lip unless told otherwise (job.job_param_defaults)
-    if raw.get("segment_strategy") == "max" and "remove_bottom_lip" not in raw:
-        raw["remove_bottom_lip"] = True
-    for name, p in SCHEMA_PARAMS.items():
-        v = raw.get(name, p["default"])
-        t = p["type"]
-        if t == "bool":
-            if not isinstance(v, bool):
-                raise ApiError("Expected true or false", name)
-        elif t == "enum":
-            vals = [o["value"] for o in p["options"]]
-            if v not in vals or isinstance(v, bool):
-                raise ApiError(f"Unknown option {v!r}", name)
-        elif t == "list":
-            if not isinstance(v, (list, tuple)) or len(v) > 64:
-                raise ApiError("Expected a list of whole numbers", name)
-            v = [_num(x, p, integer=True) for x in v]
-        elif t in ("vec2", "vec4"):
-            n = 2 if t == "vec2" else 4
-            if not isinstance(v, (list, tuple)) or len(v) != n:
-                raise ApiError(f"Expected {n} numbers", name)
-            v = [_num(x, p, integer=name in INT_VEC) for x in v]
+    for f in FIELDS:
+        v = raw.get(f["name"], f["default"])
+        if f["type"] == "enum":
+            if not isinstance(v, str) or v not in [o["value"] for o in f["options"]]:
+                raise ApiError("Choose one of the listed options", f["name"])
         else:
-            v = _num(v, p, integer=(t == "int"))
-        cfg[name] = v
+            v = _num(v, f)
+        cfg[f["name"]] = v
+    area = cfg["width"] * cfg["depth"]
+    if area * cfg["sets"] > MAX_TOTAL_AREA:
+        n = int(MAX_TOTAL_AREA // area)
+        raise ApiError(f"That is too much for one file. For a drawer this size, make up to {n} at a time.", "sets")
     return cfg
 
 
+def job_config(cfg: dict, name: str | None = None) -> dict:
+    """The gridflock-stack job (jobs/dod.json shape) this configuration stands for."""
+    params = {"plate_size": [cfg["width"], cfg["depth"]], "bed_size": list(BED),
+              "connector_intersection_puzzle": False, "numbering": False, "segment_strategy": "max",
+              **STYLES[cfg["style"]]}
+    return {"name": name or export_stem(cfg), "out_dir": "out", "params": params, "sets": cfg["sets"], "stack": {}}
+
+
 def to_engine(cfg: dict) -> tuple[Params, StackParams]:
-    pd, sd = dict(FORCED), {}
-    for k, v in cfg.items():
-        if isinstance(v, list):
-            v = tuple(v)
-        if k in ZERO_IS_NONE and v == 0:
-            v = None
-        if k in P_FIELDS:
-            pd[k] = v
-        if k in S_FIELDS and (k not in P_FIELDS or k in BOTH):
-            sd[k] = v
-    return Params(**pd), StackParams(**sd)
+    """Same construction as job.run_job, so plans and exports match the CLI."""
+    jc = job_config(cfg)
+    return (Params.from_dict(job.job_param_defaults(jc["params"])),
+            StackParams.from_dict({**jc["stack"], "sets": jc["sets"]}))
 
 
-_FIELD_NAMES = sorted(SCHEMA_PARAMS, key=len, reverse=True)
-
-
-def guess_field(msg: str) -> str | None:
-    for n in _FIELD_NAMES:
-        if re.search(rf"\b{re.escape(n)}\b", msg):
-            return n
+def friendly_error(msg: str) -> ApiError:
+    """Engine errors in plain words. They are about the drawer size as a whole, so no single field."""
     low = msg.lower()
-    for words, field in (("bed too small", "bed_size"), ("bed", "bed_size"), ("max_height", "max_height"),
-                         ("tip slice", "tip_slice"), ("lattice", "lightweight_style"), ("hollow", "hollow"),
-                         ("layer height", "layer_height"), ("plate", "plate_size")):
-        if words in low:
-            return field
-    return None
+    if "bed" in low or "segmentation" in low or "does not fit" in low:
+        return ApiError("This drawer size can't be split into pieces that fit the printer. "
+                        "Try changing the width or depth by a millimetre or two.")
+    if "max_height" in low:
+        return ApiError("That many drawers don't fit the printer's height. Try fewer drawers.", "sets")
+    return ApiError(f"This size can't be generated ({msg}). Try a slightly different width or depth.")
 
 
 # ============================================================================ plan cache
@@ -389,6 +163,22 @@ _CACHE_LOCK = threading.Lock()
 CACHE_SIZE = 8
 
 
+_PLAN_LOCK = threading.Lock()
+
+
+def _plan_like_cli(cfg: dict) -> StackPlan:
+    """plan_stacks as a fresh gridflock-stack process would run it. The engine memoises geometry
+    across plans, and a warm memo changes the triangle order of later meshes (same shape, different
+    bytes). Clearing it first, one plan at a time, keeps every export byte-identical to the CLI's."""
+    with _PLAN_LOCK:
+        stacking._BODY_CACHE.clear()
+        for fn in vars(geometry).values():
+            if callable(getattr(fn, "cache_clear", None)):
+                fn.cache_clear()
+        p, sp = to_engine(cfg)
+        return plan_stacks(p, sp)
+
+
 def config_key(cfg: dict) -> str:
     return hashlib.sha1(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
 
@@ -407,13 +197,11 @@ def get_entry(raw) -> Entry:
         if e.plan is None and e.error is None:
             t = time.perf_counter()
             try:
-                p, sp = to_engine(cfg)
-                e.plan = plan_stacks(p, sp)
+                e.plan = _plan_like_cli(cfg)
             except ApiError as err:
                 e.error = err
             except (ValueError, NotImplementedError, KeyError, AssertionError, TypeError) as err:
-                msg = str(err).strip("'\"") or type(err).__name__
-                e.error = ApiError(msg, guess_field(msg))
+                e.error = friendly_error(str(err).strip("'\"") or type(err).__name__)
             e.timings["plan_s"] = round(time.perf_counter() - t, 3)
     if e.error is not None:
         raise e.error
@@ -453,6 +241,31 @@ def _tower_json(t, host_index=None):
             "inside_cell": bool(t.inside), "brim": _r(t.brim), "host": host_index}
 
 
+def _problems(plan: StackPlan, checks: dict, sidx: dict) -> list:
+    """Only what is actually wrong, in plain words. Routine engine notes (separator corner overhang,
+    small first-layer contact, tower placement) are not problems and are not reported."""
+    out, failed = [], []
+    by_name = {st.name: st for st in plan.stacks}
+    for cs in checks["stacks"]:
+        for c in cs["checks"]:
+            if c["status"] == "FAIL":
+                failed.append(f"stack {sidx[cs['name']] + 1}: {c['check']}")
+            elif c["status"] == "WARN" and c["id"] == 13:
+                st = by_name[cs["name"]]
+                side = min(st.levels[0].plate.desc.size)
+                out.append({"level": "warn", "text":
+                            f"A stack on build plate {st.build_plate + 1} is tall and narrow "
+                            f"({st.height:g} mm high on a {side:g} mm wide piece) and could tip over while "
+                            "printing. Printing fewer drawers at a time makes it shorter."})
+    for cs in checks.get("build_plates", []):
+        failed += [f"build plate {cs['index'] + 1}: {c['check']}" for c in cs["checks"] if c["status"] == "FAIL"]
+    if failed:
+        out.insert(0, {"level": "error", "detail": "; ".join(failed), "text":
+                       "This layout failed an internal safety check, so the file may not print correctly. "
+                       "Try a slightly different drawer size, and please report it on GitHub."})
+    return out
+
+
 def build_contract(e: Entry) -> dict:
     plan, checks = e.plan, _ensure_checks(e)
     sp = plan.stack_params
@@ -466,93 +279,35 @@ def build_contract(e: Entry) -> dict:
     segments = [{
         "id": ids[d.key], "size": [_r(v) for v in d.size],
         "cells": [_r(sum(d.trace[0]), 2), _r(sum(d.trace[1]), 2)],
-        "count": sp.sets, "stack": first_stack[d.key], "segi": list(d.segi),
+        "count": sp.sets, "stack": first_stack[d.key],
         "build_plate": plan.stacks[first_stack[d.key]].build_plate,
     } for d in descs]
 
-    st_status = {c["name"]: c["status"] for c in checks["stacks"]}
-    bp_status = {c["index"]: c["status"] for c in checks.get("build_plates", [])}
     plates = []
     for bpl in plan.build_plates:
         t = bpl.tower
         host = sidx.get(t.host) if (t is not None and getattr(t, "host", None)) else None
-        members = [sidx[st.name] for st in bpl.stacks]
-        stats = [st_status.get(st.name) for st in bpl.stacks] + [bp_status.get(bpl.index)]
         plates.append({
-            "index": bpl.index, "stacks": members, "height_mm": _r(bpl.height, 3),
-            "height_limit_mm": _r(sp.max_height), "swaps": bpl.swaps, "separator_layers": bpl.separator_layers,
-            "pla_g": _r(sum(st.grams.get("pla", 0) for st in bpl.stacks), 2),
-            "petg_g": _r(sum(st.grams.get("petg", 0) for st in bpl.stacks), 2),
+            "index": bpl.index, "stacks": [sidx[st.name] for st in bpl.stacks], "height_mm": _r(bpl.height, 3),
+            "height_limit_mm": _r(sp.max_height), "swaps": bpl.swaps,
+            "pieces": sum(st.n for st in bpl.stacks),
             "prime_tower": _tower_json(t, host),
-            "status": "FAIL" if "FAIL" in stats else ("WARN" if "WARN" in stats else "PASS"),
-        })
-    tower_of = {}
-    for bp in plates:
-        if bp["prime_tower"] and bp["prime_tower"]["host"] is not None:
-            tower_of[bp["prime_tower"]["host"]] = bp["prime_tower"]
-
-    stacks = []
-    for si, st in enumerate(plan.stacks):
-        stacks.append({
-            "index": si, "name": st.name, "size": [_r(v) for v in st.levels[0].plate.desc.size],
-            "plates": st.n, "height_mm": _r(st.height, 3),
-            "pla_g": _r(st.grams.get("pla", 0), 2), "petg_g": _r(st.grams.get("petg", 0), 2),
-            "build_plate": st.build_plate, "rotation": st.stack_rotation,
-            "position": [_r(v) for v in st.position],
-            "prime_tower": tower_of.get(si),          # set on the stack hosting its build plate's tower
-            "height_limit_mm": _r(sp.max_height), "swaps": st.swaps,
-            "segments": [ids[lv.plate.desc.key] for lv in st.levels],
-            "separator_layers": [lv.separator_layers for lv in st.levels[1:]],
-            "status": st_status.get(st.name),
         })
 
-    # warnings: FAIL checks first, then plan/build-plate/stack warnings, then WARN checks
-    fails, warns = [], []
-    for cs in checks["stacks"]:
-        label = f"Stack {sidx[cs['name']] + 1}"
-        for c in cs["checks"]:
-            if c["status"] == "FAIL":
-                fails.append(f"FAIL · {label}: check {c['id']} {c['check']}")
-            elif c["status"] == "WARN":
-                warns.append(f"Check · {label}: {c['check']}")
-    for cs in checks.get("build_plates", []):
-        label = f"Plate {cs['index'] + 1}"
-        for c in cs["checks"]:
-            if c["status"] == "FAIL":
-                fails.append(f"FAIL · {label}: check {c['id']} {c['check']}")
-            elif c["status"] == "WARN":
-                warns.append(f"Check · {label}: {c['check']}")
-    other = list(plan.warnings)
-    for bpl in plan.build_plates:
-        other += [f"Plate {bpl.index + 1}: {w}" for w in bpl.warnings]
-    for si, st in enumerate(plan.stacks):
-        other += [f"Stack {si + 1}: {w}" for w in st.warnings]
-
-    seg = dict(plan.segmentation)
-    search = []
-    for c in plan.search:
-        if c["rank"] <= 6 or c["chosen"]:
-            search.append({k: c[k] for k in ("rank", "plan_x", "plan_y", "build_plates", "segments",
-                                             "max_height", "swaps", "valid", "chosen")}
-                          | {"stacks": len(c["stacks"])})
+    stacks = [{
+        "index": si, "size": [_r(v) for v in st.levels[0].plate.desc.size],
+        "plates": st.n, "height_mm": _r(st.height, 3), "build_plate": st.build_plate,
+        "height_limit_mm": _r(sp.max_height), "swaps": st.swaps,
+    } for si, st in enumerate(plan.stacks)]
 
     return {
+        "config": dict(e.cfg), "filename": f"{export_stem(e.cfg)}.3mf",
         "segments": segments, "stacks": stacks, "build_plates": plates,
         "drawer": {"size": [_r(v) for v in plan.params.plate_size]},
         "bed": {"size": [_r(v) for v in sp.bed_size]},
-        "warnings": fails + other + warns,
-        "segmentation": {"strategy": seg.get("strategy"), "plan_x": list(seg.get("plan_x", [])),
-                         "plan_y": list(seg.get("plan_y", [])), "searched": bool(seg.get("searched")),
-                         "candidates": len(plan.search)},
-        "search": search,
-        "checks": {"overall": checks["overall"], "with_warnings": checks["with_warnings"],
-                   "stacks": [{"name": c["name"], "status": c["status"],
-                               "checks": [{k: c2[k] for k in ("id", "check", "status")} for c2 in c["checks"]]}
-                              for c in checks["stacks"]],
-                   "build_plates": [{"index": c["index"], "status": c["status"],
-                                     "checks": [{k: c2[k] for k in ("id", "check", "status")} for c2 in c["checks"]]}
-                                    for c in checks.get("build_plates", [])]},
-        "tip_slice": plan.tip_slice, "plate_height": plan.plate_height, "plate_layers": plan.plate_layers,
+        "totals": {"pieces": sum(st.n for st in plan.stacks), "pieces_per_drawer": len(segments),
+                   "build_plates": len(plates), "swaps": sum(bp["swaps"] for bp in plates)},
+        "problems": _problems(plan, checks, sidx),
     }
 
 
@@ -688,17 +443,14 @@ def export_stl_zip_bytes(e: Entry) -> bytes:
 
 
 def export_stem(cfg) -> str:
-    """Job name when the config is a job preset (so the 3MF matches gridflock-stack's), else a descriptive stem."""
-    for pr in SCHEMA["presets"]:
-        if pr.get("job") and normalize(pr["config"]) == cfg:
-            return pr["job"]
-    dx, dy = cfg["plate_size"]
-    return f"gridflock_{dx:g}x{dy:g}_{cfg['sets']}sets"
+    """gridstack_280x504_6sets (+ _lightweight). Also the 3MF Title."""
+    style = "" if cfg["style"] == "standard" else f"_{cfg['style']}"
+    return f"gridstack_{cfg['width']:g}x{cfg['depth']:g}_{cfg['sets']}sets{style}"
 
 
 # ============================================================================ HTTP
 def create_app():
-    app = FastAPI(title="GridFlock configurator", docs_url="/api/docs", openapi_url="/api/openapi.json")
+    app = FastAPI(title="GridStack", docs_url="/api/docs", openapi_url="/api/openapi.json")
 
     @app.middleware("http")
     async def no_store(request, call_next):
@@ -785,30 +537,28 @@ def create_app():
     return app
 
 
-def warm(presets=(0,)):
-    for i in presets:
-        cfg = SCHEMA["presets"][i]["config"]
-        try:
-            t = time.perf_counter()
-            e = get_entry(cfg)
-            get_contract(e)
-            e.ids = e.ids or segment_ids(e.plan)[0]
-            get_glb(e, "layout", 0)
-            print(f"warmed preset {i} in {time.perf_counter() - t:.2f} s", flush=True)
-        except Exception as ex:  # noqa: BLE001
-            print(f"warming preset {i} failed: {ex}", flush=True)
+def warm():
+    """Pre-compute what the page asks for on first load: the default drawer's plan and layout mesh."""
+    try:
+        t = time.perf_counter()
+        e = get_entry({})
+        get_contract(e)
+        get_glb(e, "layout", 0)
+        print(f"warmed the default drawer in {time.perf_counter() - t:.2f} s", flush=True)
+    except Exception as ex:  # noqa: BLE001
+        print(f"warming the default drawer failed: {ex}", flush=True)
 
 
 def main(argv=None):
     import uvicorn
-    ap = argparse.ArgumentParser(prog="gridflock-web", description="GridFlock web configurator")
+    ap = argparse.ArgumentParser(prog="gridflock-web", description="GridStack web configurator (GridFlock engine)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--no-warm", action="store_true", help="do not pre-compute the first preset at startup")
+    ap.add_argument("--no-warm", action="store_true", help="do not pre-compute the default drawer at startup")
     a = ap.parse_args(argv)
     if not a.no_warm:
-        threading.Thread(target=warm, kwargs={"presets": (0, 1)}, daemon=True).start()
-    print(f"GridFlock configurator: http://{a.host}:{a.port}/", flush=True)
+        threading.Thread(target=warm, daemon=True).start()
+    print(f"GridStack: http://{a.host}:{a.port}/", flush=True)
     uvicorn.run(create_app(), host=a.host, port=a.port, log_level="warning")
 
 

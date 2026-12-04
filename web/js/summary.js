@@ -1,4 +1,4 @@
-// Summary panel rendered from POST /api/plan.
+// "Your print" panel, rendered from POST /api/plan.
 
 const h = (tag, attrs = {}, ...children) => {
   const node = document.createElement(tag);
@@ -14,138 +14,91 @@ const h = (tag, attrs = {}, ...children) => {
   return node;
 };
 
-export const mm = (v) => String(+(+v).toFixed(2));
+export const mm = (v) => String(+(+v).toFixed(1));
 export const dims = (size) => `${mm(size[0])} × ${mm(size[1])}`;
-const grams = (g) => (g >= 100 ? Math.round(g).toString() : (+g.toFixed(1)).toString());
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 export const DEFAULT_HEIGHT_LIMIT = 256;
 
-export function renderSummary(root, plan, { colorOfSize, active, onSelectStack, onSelectPlate }) {
+function howToPrint(plan) {
+  const stacked = plan.totals.swaps > 0;
+  const many = plan.totals.build_plates > 1;
+  const steps = [
+    ['Open the 3MF in Bambu Studio.', many
+      ? `It has ${plan.totals.build_plates} build plates, already arranged. Print them one after the other.`
+      : 'Everything is already arranged on the build plate. Leave it where it is.'],
+    stacked
+      ? ['Check the filaments.', 'Filament 1 is PLA for the plates, filament 2 is PETG for the thin separator sheets. Pick the spools you loaded for each.']
+      : ['Check the filament.', 'This job is a single layer of plates, so only filament 1 (PLA) is used.'],
+    ['Leave supports off.', stacked ? 'The PETG sheets do that job. Keep the prime tower where it is.' : 'The plates print flat on the bed.'],
+    ['Use dry filament and leave the door open.', stacked ? 'Damp PETG strings and can fuse to the PLA. An open door keeps PLA from overheating.' : 'An open door keeps PLA from overheating.'],
+  ];
+  if (stacked) steps.push(['Pull the stack apart.', 'When it has cooled, separate the plates and peel off the PETG sheets.']);
+  return h('ol', { class: 'steps' }, ...steps.map(([lead, rest]) => h('li', {}, h('strong', { text: lead }), ` ${rest}`)));
+}
+
+export function renderSummary(root, plan, { colorOfSize, active, onSelectPlate, onExport, exportState = {} }) {
   root.textContent = '';
   if (!plan) {
-    root.append(h('div', { class: 'summary-empty' },
-      h('p', { text: 'No plan yet.' }),
-      h('p', { class: 'muted', text: 'The plan appears here once the configuration is valid.' })));
+    root.append(h('div', { class: 'sum-section summary-empty' },
+      h('h2', { text: 'Your print' }),
+      h('p', { class: 'muted', text: 'Working out how to print your drawer…' })));
     return;
   }
 
-  const totalPlates = plan.stacks.reduce((a, s) => a + s.plates, 0);
-  const pla = plan.stacks.reduce((a, s) => a + s.pla_g, 0);
-  const petg = plan.stacks.reduce((a, s) => a + s.petg_g, 0);
+  const t = plan.totals;
+  const drawers = plan.config.sets;
 
-  // ---- header
+  // ---- headline + download
+  const busy = exportState.busy;
   root.append(h('section', { class: 'sum-section sum-head' },
-    h('h2', { text: 'Print plan' }),
-    h('p', { class: 'sum-drawer' },
-      h('span', { class: 'muted', text: 'Drawer ' }),
-      h('span', { class: 'mono', text: `${dims(plan.drawer.size)} mm` })),
-    h('dl', { class: 'totals' },
-      h('div', {}, h('dt', { text: 'Plates' }), h('dd', { class: 'mono', text: String(totalPlates) })),
-      h('div', {}, h('dt', { text: plan.build_plates ? 'Build plates' : 'Stacks' }), h('dd', { class: 'mono', text: String(plan.build_plates ? plan.build_plates.length : plan.stacks.length) })),
-      h('div', {}, h('dt', { text: 'PLA' }), h('dd', { class: 'mono', text: `${grams(pla)} g` })),
-      h('div', {}, h('dt', { text: 'PETG' }), h('dd', { class: 'mono', text: `${grams(petg)} g` })))));
+    h('h2', { text: 'Your print' }),
+    h('p', { class: 'sum-lead' },
+      h('strong', { text: plural(t.pieces, 'piece') }), ` for ${plural(drawers, 'drawer')} of ${dims(plan.drawer.size)} mm, on `,
+      h('strong', { text: plural(t.build_plates, 'build plate') }), '.'),
+    h('button', {
+      type: 'button', class: 'btn btn-primary btn-download', id: 'export3mf', disabled: exportState.disabled || busy === '3mf',
+      onclick: () => onExport('3mf'),
+    }, h('span', { class: 'btn-label', text: busy === '3mf' ? 'Preparing your file…' : 'Download 3MF for Bambu Studio' })),
+    h('p', { class: 'sum-alt' },
+      h('span', { class: 'mono file-name', text: plan.filename }),
+      h('button', { type: 'button', class: 'link', id: 'exportStl', disabled: exportState.disabled || busy === 'stl-zip', onclick: () => onExport('stl-zip') },
+        busy === 'stl-zip' ? 'Preparing…' : 'or get STL files (.zip)')),
+    exportState.error ? h('p', { class: 'export-error', role: 'alert', text: exportState.error }) : null));
 
-  // ---- segments
-  const rows = plan.segments.map((s) => h('tr', {},
-    h('td', {}, h('span', { class: 'swatch', style: `background:${colorOfSize(s.size)}` }), h('span', { class: 'seg-id', text: s.id })),
-    h('td', { class: 'mono', text: dims(s.size) }),
-    h('td', { class: 'mono', text: `${s.cells[0]} × ${s.cells[1]}` }),
-    h('td', { class: 'mono num-cell', text: String(s.count) }),
-    h('td', { class: 'mono num-cell', text: String(s.stack + 1) })));
-  root.append(h('section', { class: 'sum-section' },
-    h('h3', {}, 'Segments', h('span', { class: 'count', text: String(plan.segments.length) })),
-    h('table', { class: 'seg-table' },
-      h('thead', {}, h('tr', {},
-        h('th', { text: 'ID' }), h('th', { text: 'Size, mm' }), h('th', { text: 'Cells' }),
-        h('th', { class: 'num-cell', text: 'Qty' }), h('th', { class: 'num-cell', text: 'Stack' }))),
-      h('tbody', {}, ...rows))));
+  // ---- problems, only when there are any
+  const problems = plan.problems || [];
+  if (problems.length) {
+    root.append(h('section', { class: 'sum-section' },
+      h('h3', { text: 'Heads up' }),
+      h('ul', { class: 'warn-list' }, ...problems.map((p) => h('li', { class: p.level === 'error' ? 'warn-fail' : null, title: p.detail || null },
+        h('span', { class: 'warn-icon', 'aria-hidden': 'true', text: '!' }), h('span', { text: p.text }))))));
+  }
 
-  // ---- build plates, with their stacks
-  const meter = (value, limit) => {
-    const ratio = value / limit;
-    const over = ratio > 1 + 1e-9;
-    return [over, h('span', { class: `meter ${over ? 'over' : ''}`, role: 'img', 'aria-label': `Height ${mm(value)} of ${mm(limit)} mm` },
-      h('span', { class: 'meter-fill', style: `width:${Math.min(100, ratio * 100).toFixed(1)}%` }))];
-  };
-  const mats = (pla, petg, extra) => h('span', { class: 'stack-row mats' },
-    h('span', {}, h('span', { class: 'dot dot-pla' }), h('span', { class: 'mono', text: `${grams(pla)} g` }), ' PLA'),
-    h('span', {}, h('span', { class: 'dot dot-petg' }), h('span', { class: 'mono', text: `${grams(petg)} g` }), ' PETG'),
-    extra);
-  const stackCard = (s) => {
-    const selected = active.mode === 'stack' && active.stack === s.index;
-    const tower = s.prime_tower ? (s.prime_tower.inside_cell ? 'tower in a cell' : 'tower') : '';
+  // ---- build plates and their stacks
+  const cards = plan.build_plates.map((bp) => {
+    const selected = active.mode === 'plate' && active.plate === bp.index;
+    const members = bp.stacks.map((i) => plan.stacks[i]).filter(Boolean);
     return h('li', {},
       h('button', {
-        type: 'button', class: 'stack-card stack-card-sub', 'aria-pressed': selected ? 'true' : 'false',
-        title: `Isolate stack ${s.index + 1} in the viewport`, onclick: () => onSelectStack(s.index),
+        type: 'button', class: 'plate-card', 'aria-pressed': selected ? 'true' : 'false',
+        title: `Show build plate ${bp.index + 1} in the preview`, onclick: () => onSelectPlate(bp.index),
       },
-      h('span', { class: 'stack-title' },
+      h('span', { class: 'plate-title' },
+        h('span', { class: 'plate-name', text: `Build plate ${bp.index + 1}` }),
+        h('span', { class: 'plate-meta', text: `${mm(bp.height_mm)} mm tall` })),
+      h('span', { class: 'plate-swaps', text: bp.swaps ? `${plural(bp.swaps, 'filament swap')}` : 'No filament swaps' }),
+      h('span', { class: 'stack-rows' }, ...members.map((s) => h('span', { class: 'stack-row' },
         h('span', { class: 'swatch', style: `background:${colorOfSize(s.size)}` }),
-        h('span', { class: 'stack-name', text: `Stack ${s.index + 1}` }),
-        h('span', { class: 'mono stack-size', text: `${dims(s.size)} mm` })),
-      h('span', { class: 'stack-row' },
-        h('span', { class: 'mono', text: `${s.plates} ${s.plates === 1 ? 'plate' : 'plates'} · ${mm(s.height_mm)} mm` }),
-        h('span', { class: 'muted', text: [s.rotation ? `rotated ${s.rotation}°` : '', tower].filter(Boolean).join(' · ') }))));
-  };
-  const plates = plan.build_plates || [];
-  if (plates.length) {
-    const cards = plates.map((bp) => {
-      const selected = active.mode === 'plate' && active.plate === bp.index;
-      const limit = bp.height_limit_mm ?? DEFAULT_HEIGHT_LIMIT;
-      const [over, bar] = meter(bp.height_mm, limit);
-      const t = bp.prime_tower;
-      const towerText = !t ? 'no tower' : t.host != null ? `tower: stack ${t.host + 1}` : 'tower beside';
-      const members = bp.stacks.map((i) => plan.stacks[i]).filter(Boolean);
-      return h('li', { class: 'plate-item' },
-        h('button', {
-          type: 'button', class: 'stack-card plate-card', 'aria-pressed': selected ? 'true' : 'false',
-          title: `Show build plate ${bp.index + 1} in the viewport`, onclick: () => onSelectPlate(bp.index),
-        },
-        h('span', { class: 'stack-title' },
-          h('span', { class: 'stack-name', text: `Plate ${bp.index + 1}` }),
-          h('span', { class: 'mono stack-size', text: `${members.length} ${members.length === 1 ? 'stack' : 'stacks'} · ${bp.swaps} swaps` })),
-        h('span', { class: 'stack-row' },
-          h('span', { class: 'mono', text: `${members.reduce((a, s) => a + s.plates, 0)} plates` }),
-          h('span', { class: `mono ${over ? 'over' : ''}`, text: `${mm(bp.height_mm)} / ${mm(limit)} mm` })),
-        bar,
-        mats(bp.pla_g, bp.petg_g, h('span', { class: 'muted', text: towerText }))),
-        h('ul', { class: 'stack-list stack-sublist' }, ...members.map(stackCard)));
-    });
-    root.append(h('section', { class: 'sum-section' },
-      h('h3', {}, 'Build plates', h('span', { class: 'count', text: String(plates.length) })),
-      h('ul', { class: 'stack-list' }, ...cards)));
-  } else {
-    root.append(h('section', { class: 'sum-section' },
-      h('h3', {}, 'Stacks', h('span', { class: 'count', text: String(plan.stacks.length) })),
-      h('ul', { class: 'stack-list' }, ...plan.stacks.map(stackCard))));
-  }
-
-  // ---- split search
-  const search = plan.search || [];
-  if (search.length) {
-    const seg = plan.segmentation || {};
-    const rows = search.map((c) => h('tr', { class: c.chosen ? 'chosen' : null, title: c.valid ? '' : 'does not fit the bed' },
-      h('td', { class: 'mono', text: `${c.plan_x.join('+')} × ${c.plan_y.join('+')}` }),
-      h('td', { class: 'mono num-cell', text: String(c.build_plates) }),
-      h('td', { class: 'mono num-cell', text: String(c.stacks) }),
-      h('td', { class: 'mono num-cell', text: String(c.segments) }),
-      h('td', { class: 'mono num-cell', text: mm(c.max_height) }),
-      h('td', { class: 'mono num-cell', text: String(c.swaps) })));
-    root.append(h('section', { class: 'sum-section' },
-      h('h3', {}, 'Split search', h('span', { class: 'count', text: `${seg.candidates ?? search.length}` })),
-      h('table', { class: 'seg-table search-table' },
-        h('thead', {}, h('tr', {},
-          h('th', { text: 'Cells X × Y' }), h('th', { class: 'num-cell', text: 'Plates' }), h('th', { class: 'num-cell', text: 'Stacks' }),
-          h('th', { class: 'num-cell', text: 'Segs' }), h('th', { class: 'num-cell', text: 'Max h' }), h('th', { class: 'num-cell', text: 'Swaps' }))),
-        h('tbody', {}, ...rows))));
-  }
-
-  // ---- warnings
-  const warnings = plan.warnings || [];
+        h('span', { class: 'stack-count', text: `${s.plates} ×` }),
+        h('span', { class: 'stack-size', text: `${dims(s.size)} mm` }),
+        h('span', { class: 'stack-height', text: `${mm(s.height_mm)} mm high` }))))));
+  });
   root.append(h('section', { class: 'sum-section' },
-    h('h3', {}, 'Warnings', h('span', { class: `count ${warnings.length ? 'count-warn' : ''}`, text: String(warnings.length) })),
-    warnings.length
-      ? h('ul', { class: 'warn-list' }, ...warnings.map((w) => h('li', { class: /^FAIL\b/.test(w) ? 'warn-fail' : null },
-        h('span', { class: 'warn-icon', 'aria-hidden': 'true', text: '!' }), h('span', { text: w }))))
-      : h('p', { class: 'muted ok-line', text: 'None. The plan fits the printer as configured.' })));
+    h('h3', { text: t.build_plates === 1 ? 'What gets printed' : 'What gets printed, per build plate' }),
+    h('ul', { class: 'plate-list' }, ...cards),
+    t.swaps ? h('p', { class: 'help', text: `${plural(t.swaps, 'filament swap')} in total. The AMS does them for you.` }) : null));
+
+  // ---- how to print
+  root.append(h('section', { class: 'sum-section' }, h('h3', { text: 'How to print' }), howToPrint(plan)));
 }

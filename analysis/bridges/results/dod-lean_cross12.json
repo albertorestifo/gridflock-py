@@ -1,0 +1,141 @@
+{
+ "job": "dod",
+ "small": false,
+ "variant": "lean_cross12",
+ "profile": {
+  "sparse_infill_density": "12%",
+  "top_shell_layers": 3,
+  "top_shell_thickness": 0,
+  "ensure_vertical_shell_thickness": "disabled",
+  "sparse_infill_pattern": "crosshatch"
+ },
+ "overall": "PASS",
+ "seconds": 171,
+ "plates": [
+  {
+   "grams_pla": 615.15,
+   "grams_petg": 72.64,
+   "time": "1d 1h 38m 40s; total estimated time: 1d 1h 45m 42s",
+   "bridges": {
+    "max_span_mm": 6.0,
+    "bridge": {
+     "T0": {
+      "runs": 79568,
+      "max_len_mm": 166.26,
+      "max_span_mm": 4.7,
+      "over_limit": 0,
+      "worst": [
+       [
+        4.7,
+        166.26,
+        61.4,
+        85.07,
+        181.73,
+        85.07,
+        15.47
+       ],
+       [
+        4.7,
+        166.26,
+        51.8,
+        85.07,
+        15.47,
+        85.07,
+        181.73
+       ],
+       [
+        4.7,
+        166.26,
+        42.2,
+        85.07,
+        15.47,
+        85.07,
+        181.73
+       ]
+      ]
+     },
+     "T1": {
+      "runs": 8,
+      "max_len_mm": 2.01,
+      "max_span_mm": 0.0,
+      "over_limit": 0,
+      "worst": []
+     }
+    },
+    "floating": {
+     "T0": {
+      "runs": 27872,
+      "max_len_mm": 163.34,
+      "max_span_mm": 4.7,
+      "over_limit": 0,
+      "worst": [
+       [
+        4.7,
+        163.34,
+        42.0,
+        167.13,
+        217.97,
+        3.79,
+        218.0
+       ],
+       [
+        4.7,
+        163.34,
+        42.0,
+        164.71,
+        188.5,
+        1.37,
+        188.47
+       ],
+       [
+        4.7,
+        34.49,
+        70.8,
+        248.7,
+        99.72,
+        214.21,
+        99.69
+       ]
+      ]
+     },
+     "T1": {
+      "runs": 26892,
+      "max_len_mm": 34.68,
+      "max_span_mm": 0.0,
+      "over_limit": 0,
+      "worst": [
+       [
+        0.0,
+        34.68,
+        57.6,
+        252.31,
+        179.16,
+        252.37,
+        144.48
+       ],
+       [
+        0.0,
+        34.68,
+        57.6,
+        252.31,
+        137.16,
+        252.37,
+        102.48
+       ],
+       [
+        0.0,
+        34.68,
+        57.6,
+        252.31,
+        95.16,
+        252.37,
+        60.48
+       ]
+      ]
+     }
+    },
+    "ok": true
+   }
+  }
+ ]
+}

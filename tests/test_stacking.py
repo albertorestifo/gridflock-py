@@ -265,6 +265,42 @@ def test_padding_on_opposite_sides_needs_no_props(extra):
     assert rep["overall"] == "PASS"
 
 
+@pytest.mark.parametrize("size,sets", [((150, 150), 1), ((200, 300), 2)])
+def test_lattice_tower_cell_is_a_closed_cell_column(size, sets):
+    # lattice cells are closed by 1.2 mm ribs between 12 mm posts: the tower-cell check must accept
+    # them (it used to require a 3 mm band > 50 % plate, which lattice cells never reach)
+    pl = plan_stacks(Params.from_dict({**BASE, "plate_size": list(size), "bed_size": [256, 256],
+                                       "segment_strategy": "max", "lightweight_style": 1}), StackParams(sets=sets))
+    assert any(b.tower is not None and b.tower.inside for b in pl.build_plates)
+    rep = check_plan(pl)
+    tower_checks = [c for s in rep["stacks"] for c in s["checks"] if c["check"].startswith("tower cell")]
+    assert tower_checks and all(c["status"] == "PASS" for c in tower_checks)
+    assert rep["overall"] == "PASS"
+
+
+def test_tower_cell_check_rejects_open_regions():
+    import manifold3d as mf
+    from gridflock.stack_checks import _enclosed_cell
+    ring = mf.CrossSection.square((44.0, 44.0)).translate((-22, -22)) - mf.CrossSection.square((40.0, 40.0)).translate((-20, -20))
+    assert _enclosed_cell(ring, (0.0, 0.0))
+    opened = ring - mf.CrossSection.square((5.0, 50.0)).translate((15, -25))     # one side cut open
+    assert not _enclosed_cell(opened, (0.0, 0.0))
+    assert not _enclosed_cell(ring, (21.0, 0.0))                                  # centre on the wall
+
+
+def test_lattice_mirrored_corner_padding_gets_a_prop():
+    # 520 x 480, 2 sets, lattice: the NW and NE corner pieces (8 mm open-frame padding on opposite
+    # sides, 9 mm on the same side) share a stack; no rotation lines both paddings up, so the upper
+    # piece's 0.8 mm padding wall hangs 8 mm past the plate below. It needs a prop of at least
+    # prop_min_width (it used to be dropped as too thin -> "separator cantilever" FAIL).
+    pl = plan_stacks(Params.from_dict({**BASE, "plate_size": [520, 480], "bed_size": [256, 256],
+                                       "segment_strategy": "max", "lightweight_style": 1}), StackParams(sets=2))
+    assert not any("needs a prop but none fits" in w for st in pl.stacks for w in st.warnings)
+    assert any(lv.props_pla is not None for st in pl.stacks for lv in st.levels)
+    rep = check_plan(pl)
+    assert rep["overall"] == "PASS"
+
+
 def test_tower_depth_grows_with_height():
     from gridflock.stacking import bambu_min_tower_depth, tower_fits_cell, tower_size
     sp = StackParams()
@@ -331,7 +367,7 @@ def test_part_settings_lip_and_flush_in_3mf(tmp_path):
     sep = ms[ms.index('value="separators"'):][:600]
     assert 'key="sparse_infill_density" value="100%"' in sep          # solid separator film
     pl = ms[ms.index('value="plates"'):][:800]
-    for k, v in (("sparse_infill_density", "0%"), ("top_shell_layers", "3"),
+    for k, v in (("sparse_infill_density", "12%"), ("sparse_infill_pattern", "crosshatch"), ("top_shell_layers", "3"),
                  ("ensure_vertical_shell_thickness", "disabled")):
         assert f'key="{k}" value="{v}"' in pl
     # flush (1->2 230, 2->1 700) in the 2x2 matrix

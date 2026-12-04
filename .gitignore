@@ -25,3 +25,4 @@ analysis/material/results/*.json
 .pytest_cache/
 .DS_Store
 *.gcode
+analysis/bridges/runs/

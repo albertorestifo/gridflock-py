@@ -13,6 +13,8 @@ Options (Params, "# --- lightweight ---" block):
   nothing cuts below 2.5 (the clamp only applies when plate_top or lattice is active). Hollow cores are capped at ``plate_top - 0.6`` (closed 0.6 mm roof).
 - ``hollow_bottom_skin``: hollow core starts at this z instead of 0 (closed floor). Needed when
   hollow plates are stacked flipped: the open core would leave the next plate's land unsupported.
+  A closed core also keeps a solid ``HOLLOW_NODE_PLUG`` square at every grid intersection so the
+  skin that closes it is bridgeable (straight channels only).
   ``for_stacking(p)`` forces ``STACKING_HOLLOW_SKIN`` for hollow plates.
 - ``lightweight_style = LATTICE``: lipless plate ∩ keep-mask, where the keep-mask is a square post
   (``lattice_post``) at every grid intersection, a ``lattice_rib`` strip along every grid line
@@ -45,6 +47,11 @@ LATTICE_DEFAULT_TOP = 3.0
 HOLLOW_CAP = 0.6
 HOLLOW_SKIN_MAX = 1.0
 STACKING_HOLLOW_SKIN = 0.4
+# closed hollow cores (hollow_bottom_skin > 0, i.e. stacked prints) keep a solid square of this side at
+# every grid intersection: the core is then a set of straight channels (<= 2.7 mm wide) whose closing
+# skin a 45° bridge crosses in < 4 mm. Without it the four rounded cell-corner fillets make the node
+# void ~9 mm across on the diagonal (and Bambu bridges the channels lengthwise, 166 mm unanchored).
+HOLLOW_NODE_PLUG = 2 * C.BASEPLATE_OUTER_RADIUS  # 8 (6.6 is the minimum; it slices 9 % slower on DoD)
 # corner radius of the cell opening at the band: posts narrower than 2*this hold nothing
 POST_MIN = 2 * C.BASEPLATE_OUTER_RADIUS  # 8
 POST_MAX = 30.0
@@ -176,6 +183,11 @@ def build_lightweight_segment(desc: SegmentDescriptor, p: Params) -> mf.Manifold
         z1 = th - eh - HOLLOW_CAP if requested_top(p) is not None else th + 1
         if q.hollow_bottom_skin > 0 or requested_top(p) is not None:
             core = core ^ scad.cube((_BIG, _BIG, z1 - z0), (-_BIG / 2, -_BIG / 2, z0))
+        if q.hollow_bottom_skin > 0:
+            xs, ys = grid_lines(desc)
+            plugs = scad.union2d([scad.square((HOLLOW_NODE_PLUG, HOLLOW_NODE_PLUG), center=True).translate((x, y))
+                                  for x in xs for y in ys])
+            core = core - scad.linear_extrude(plugs, th + 2).translate((0, 0, -eh - 1))
         subtract.append(core)
 
     open_padding = ((q.hollow and q.hollow_padding == C.HOLLOW_PADDING_OPEN_FRAME) or q.open_frame_padding
