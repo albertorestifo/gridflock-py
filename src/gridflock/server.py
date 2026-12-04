@@ -106,7 +106,7 @@ GROUPS = [
            "as large as the bed allows on both axes, no stagger, the remainder in one strip per axis.",
            type="enum", options=[("upstream", "Upstream (staggered)"), ("max", "Max (biggest that fit)")]),
         _p("optimize_segments", "max strategy only: search every split of the drawer for the fewest build plates, "
-           "then fewest stacks and segments (see Split search in the plan). Off: greedy biggest-first split.",
+           "then fewest over-tall stacks, then the biggest pieces, then fewest segments/stacks (see Split search in the plan). Off: greedy biggest-first split.",
            label="Optimize split"),
         _p("segment_plan_x", "max strategy only: explicit cells per segment along X, e.g. 6, 1 (must add up to the "
            "drawer's cells, a half cell counts as 1). Empty = automatic.", type="list", label="Split X (cells)",
