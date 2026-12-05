@@ -33,7 +33,7 @@ function howToPrint(plan) {
     ['Leave supports off.', stacked ? 'The PETG sheets do that job. Keep the prime tower where it is.' : 'The plates print flat on the bed.'],
     ['Use dry filament and leave the door open', stacked ? '(if your printer has one). Damp PETG strings and can fuse to the PLA. An open door keeps PLA from overheating.' : '(if your printer has one). An open door keeps PLA from overheating.'],
   ];
-  if (stacked) steps.push(['Pull the stack apart.', 'When it has cooled, separate the plates and peel off the PETG sheets.']);
+  if (stacked) steps.push(['Pull the stack apart.', 'When it has cooled, twist or pry the plates apart at a corner. Small PLA pegs through each PETG sheet hold the plates down while printing; they snap off by hand. Peel off the PETG sheets and pick off any peg stub left on a plate.']);
   return h('ol', { class: 'steps' }, ...steps.map(([lead, rest]) => h('li', {}, h('strong', { text: lead }), ` ${rest}`)));
 }
 

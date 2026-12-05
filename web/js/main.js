@@ -295,8 +295,9 @@ function onHover(info, event) {
     title = 'Separator sheet';
     detail = 'PETG · peels off after printing';
   } else if (info.kind === 'prop') {
-    title = 'Support prop';
-    detail = 'PLA · comes away with the separator';
+    // PLA between two plates: breakaway anchor pegs through the separator (and support props, if any)
+    title = 'Anchor pegs';
+    detail = 'PLA · hold the plates down while printing, snap off by hand';
   } else {
     const stack = state.plan.stacks[info.stack];
     title = `Plate ${info.level + 1}${stack ? ` of ${stack.plates}` : ''}`;

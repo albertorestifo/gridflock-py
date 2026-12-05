@@ -71,6 +71,33 @@ Pitch `P = H + n·lh` = 4.60 mm.
         cell (36.3 free)  │rib│  cell
 ```
 
+## 2a. Breakaway PLA anchors (2026-12-05)
+
+PLA and PETG do not bond, so a plate above the bed plate only rests on its separator. On the third adhoc 480 × 504 print (P2S), plate 2 curled while floating, and plate 3 detached and turned to spaghetti once the nozzle hit its curled corner. Fix: PLA columns through every separator (`anchors`, default on), part of the `plates` part, fused to plate N's top and to plate N+1's underside, and cut out of the PETG (`anchor_clearance`, 0).
+
+**Sites** (`stacking.anchor_solid` / `anchor_sites`, all from the placed meshes):
+- `solid = T(lo) ∩ D_if(up) ∩ slice(lo, top − 2 lh) ∩ slice(up, bottom + 2 lh)`: both faces are there and both plates are solid at least 2 layers deep. For hollow plates that rules out a thin skin over the core.
+- Feasible centres `C = erode(solid, r) ∩ erode(F, r) ∩ erode(outline, r + anchor_edge_clearance)`, with r = `anchor_diameter` / 2.
+- Targets: for each outline corner, the nearest point of `C` within a band along each of its two edges; then points every `anchor_spacing` along longer edges; picks closer than 10 mm merge. An interface with no site is a check failure.
+- What standard plates offer, measured on DoD and adhoc:
+  - interior crest-land crossings: a 4.6 mm flat, 7.9 mm² of centres for r = 0.8;
+  - edge T-junctions: centres 0.8–2.3 mm in from the outline;
+  - padding strips: the whole strip.
+- A bare 0.9 mm land never fits a 1.6 mm disc, and neither does an unpadded outline corner 1 mm inside the outline (0.45 mm edge lands). So an unpadded corner is held by the two T-junctions 42 mm along its edges, and a padded corner by a site about 2.4 mm in from both edges.
+- **Deviation from the brief:** the anchor clears the outline by `anchor_edge_clearance` = 1 mm, not 2 mm, because a T-junction offers at most 1.5 mm. DoD: 10 per interface (234.5 stack), 6 (45.5 strip); lattice the same; hollow 6 / 3; adhoc 10.
+
+**Sliced** (DoD, Bambu Studio 02.09 CLI):
+- The anchor prints as an outer and an inner wall loop in each separator layer.
+- The plate below keeps its top surface under the anchor and the plate above its bottom surface over it, so the anchor bonds to skin on both sides.
+- The interface and bridge gates are unchanged (worst interface stretch 0.15 mm).
+
+**Break-off estimate.**
+- Per anchor: A = π·0.8² = 2.0 mm². At a PLA layer bond of 20–30 MPa that is 40–60 N to snap in tension and about 25–45 N in shear.
+- Curl demand: σ ≈ E·α·ΔT ≈ 3.5 GPa × 70e-6 × 25 K ≈ 6 MPa in a fresh 0.2 mm skin, 2.1 mm off the plate's mid-plane. That is about 2.5 N·mm per mm of width, ~100 N·mm over a 42 mm corner zone, so ~5 N on an anchor 20 mm away: a margin of about 10. A nozzle strike is a few N in shear.
+- By hand: a straight pull needs all anchors at once (10 × 50 N), but prying a corner loads them one at a time. A blade twisted between two plates at a corner gives about 10:1 leverage, so roughly 5 N at the fingers per anchor.
+- Other diameters: 1.2 mm gives 23–34 N and 2.0 mm gives 63–94 N, and 2.0 mm no longer fits the edge T-junctions.
+- **[verify by printing]** which face keeps the stub (≤ 0.6 mm). On the crest it would touch a bin's wall, and under a plate it would make the plate rock. Either way pick it off.
+
 ## 3. Regions not above the lower plate
 
 Nothing may stand past the outline of what is directly below (2026-12-04; it used to tolerate up to `max_cantilever` = 2 mm at "outline corner mismatches", which printed as a PETG ledge in air, up to 1.66 mm, at every rounded-under-square corner).
@@ -86,9 +113,15 @@ The DoD stacks (same size, rotation-aligned) must produce `props = ∅`; assert 
 
 ## 4. Swaps, purge, prime tower
 
-Plates never share a layer with a separator, so separator layers are PETG-only:
+Plates never share a layer with a separator, so separator layers are PETG, plus the PLA anchors (§2a):
 
-- swaps = `2·(N−1)`, independent of separator thickness
+- Measured on DoD: Bambu starts every layer with the filament already loaded. A plate / 3 anchored layers / plate sequence is {0} {0,1} {1,0} {0,1} {0}, so 4 changes per interface (`stacking.count_swaps`). With n anchored layers an interface costs n + (n mod 2) changes: 2 layers cost 2, the same as no anchors. Without anchors it is 2.
+- Measured cost of anchors, 3 layers:
+  - DoD: 34 → 68 changes, +12.2 g PLA, +1.7 g PETG, +48 min. Per interface that is 0.82 g and 2.8 min.
+  - adhoc, 47 plates: 92 → 184 changes, +26.6 g PLA, +0.6 g PETG, +1 h 06 min. Per interface that is 0.59 g and 1.4 min.
+  - Both are within the ~930 mm³ flush per extra pair.
+- Cheaper option, not the default: `separator_layers` 2 with anchors. DoD then has 34 changes, 613.4 g PLA, 47.7 g PETG and 24 h 08 min, cheaper than today's 3 layers without anchors. It goes back to the 2-layer PETG film that the Bambu PLA/PETG wiki's 3 layers replaced, and has not been printed.
+- swaps without anchors = `2·(N−1)`, independent of separator thickness
 - height = `N·H + (N−1)·n·lh`; N_max at 256 mm = 55
 
 | N plates | height | swaps | PETG (solid 6x6) |
@@ -145,6 +178,7 @@ export 3MF object: parts {plates: fil 1, separator: fil 2, props: fil 1 if any}
 5. Separator support: `erode(F − T, max_bridge/2)` empty; every component of `F` overlaps `T` by ≥ 2 mm²; cantilever ≤ `max_cantilever`; **outline**: `F − offset(fill_holes(closing(T', 0.5)), 0.05)` and `D_if − …` empty (FAIL), where `T'` is the lower plate top plus the PLA prop tops, holes are the lower plate's cell openings (bridged, covered by the erosion), the 0.5 mm closing bridges the 0.6 mm prop clearance channel, and 0.05 mm (1/8 of a line width) absorbs facet differences of the r 4 corner arcs and float noise.
 6. Every plate, separator and prop z-face lies on `k·lh` (±1e-6); `flh` multiple of `lh` (W). Hollow: roof left after slice ≥ 2·lh.
 7. Separator z-ranges are disjoint from all plate z-ranges (PETG-only layers); no PETG at z = 0.
+7a. Anchors (check 14): every interface has some. Each one spans exactly the separator band, and its footprint lies on plate solid both below and above. vol(anchor ∩ separator, plates) = 0. Mixed layers (B5) are exactly the anchored separator layers, and the swaps (B6) follow `count_swaps`. G-code: every planned anchor has ≥ 2 mm of T0 extrusion within its radius in each separator layer (`job.anchor_gcode_check`, extruder offset added back).
 8. Bed plate: contact area ≥ `min_bed_contact` (W).
 9. Height ≤ 256; footprint incl. props within bed minus `bed_margin`.
 10. Free column: `proj(everything) ∩ keepout = ∅`; inscribed square ≥ tower + 2·clearance; chosen cell exists on every level.
@@ -167,6 +201,11 @@ export 3MF object: parts {plates: fil 1, separator: fil 2, props: fil 1 if any}
 | `separator_layers` | 2 | 1–5 |
 | `separator_layers_bridge` | 3 | 2–6 |
 | `separator_margin` | 0.4 | 0–1.5 |
+| `anchors` | true | bool |
+| `anchor_diameter` | 1.6 | 1.2–2.0 |
+| `anchor_spacing` | 120 | mm along an edge |
+| `anchor_edge_clearance` | 1.0 | 0–1.5 |
+| `anchor_clearance` | 0 | 0–0.3 |
 | `overhang_angle` | 47 | 45–60 |
 | `max_bridge` | 6.0 | 0–8 |
 | `max_cantilever` | 2.0 | 0–4 |

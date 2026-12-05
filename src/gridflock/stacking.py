@@ -54,6 +54,16 @@ class StackParams:
     separator_layers: int = 3           # Bambu PLA/PETG mutual-support wiki: 3 interface layers
     separator_layers_bridge: int = 3    # used where the separator bridges an open span
     separator_margin: float = 0.4
+    # Breakaway PLA anchors (docs/stacking-design.md section 2a): PLA columns through every separator,
+    # fused to the plate below and the plate above, so no plate floats on its PETG and curls loose
+    # (adhoc 480 x 504 print 3: plate 2 curled, plate 3 detached). Sites are derived from the meshes:
+    # where both plates are solid (>= 2 layers deep) and the separator is, near every outline corner
+    # (on each adjacent edge) and every anchor_spacing along the edges.
+    anchors: bool = True
+    anchor_diameter: float = 1.6        # mm; ~2 mm2 of PLA layer bond: 40-60 N to snap, ~5 N of curl
+    anchor_spacing: float = 120.0       # edges longer than this get intermediate anchors
+    anchor_edge_clearance: float = 1.0  # anchor edge to the plate outline (edge T-junctions allow <= 1.5)
+    anchor_clearance: float = 0.0       # extra gap cut around the anchor out of the PETG separator
     overhang_angle: float = 47.0        # from vertical; threshold n.z < -sin(angle)
     max_bridge: float = 6.0
     max_cantilever: float = 2.0
@@ -195,6 +205,9 @@ class Level:
     sep_z1: float = 0.0
     props_pla: mf.Manifold | None = None        # props supporting this plate, PLA bands
     props_petg: mf.Manifold | None = None       # props supporting this plate, PETG bands
+    anchors: mf.Manifold | None = None          # PLA anchor columns in the separator under this plate
+    anchor_points: list = field(default_factory=list)   # bed xy of each anchor centre
+    anchor_diameter: float = 0.0                # as built (smaller than StackParams' only on tiny pieces)
     info: dict = field(default_factory=dict)    # per-interface numbers (areas, warnings)
 
 
@@ -239,6 +252,8 @@ class Stack:
         for lv in self.levels:
             if kind == "plates":
                 bodies.append(lv.plate.manifold)
+                if lv.anchors is not None and not lv.anchors.is_empty():
+                    bodies.append(lv.anchors)   # PLA columns, fused to the plates above and below
             elif kind == "padding_band":
                 if lv.plate.padding_band is not None:
                     bodies.append(lv.plate.padding_band)
@@ -312,6 +327,10 @@ class StackPlan:
                 "segments": [lv.plate.name for lv in st.levels],
                 "rotations": [lv.plate.rot for lv in st.levels],
                 "separator_layers": [lv.separator_layers for lv in st.levels[1:]],
+                # breakaway PLA anchors: centres (bed xy) per interface (index 0 = under level 1)
+                "anchor_diameter": self.stack_params.anchor_diameter if self.stack_params.anchors else None,
+                "anchor_diameters": [lv.anchor_diameter for lv in st.levels[1:]],
+                "anchor_points": [[[round(v, 3) for v in q] for q in lv.anchor_points] for lv in st.levels[1:]],
                 "grams": {k: round(v, 2) for k, v in st.grams.items()},
                 "volumes_mm3": {k: round(v, 1) for k, v in st.volumes.items()},
                 "tower": None if t is None else {
@@ -1491,7 +1510,20 @@ def _build_plate(bi, members, local, cls_of, bp, sp, H_layers) -> "BuildPlate":
                 lv.separator_layers = n_plate
                 lv.sep_z0, lv.sep_z1 = lo.z1, pp.z0
                 if not F.is_empty():
-                    lv.separator = mf.Manifold.extrude(F, pp.z0 - lo.z1).translate((0, 0, lo.z1))
+                    Fs = F
+                    if sp.anchors:
+                        pts, dia, note = _interface_anchors(lo, pp, s_["T"][i - 1], s_["D"][i], F, sp)
+                        if note:
+                            s_["warnings"].append(f"interface {i}: {note}")
+                        if pts:
+                            discs = union2d([anchor_disc(q, dia) for q in pts])
+                            lv.anchor_points, lv.anchor_diameter = pts, dia
+                            lv.anchors = mf.Manifold.extrude(discs, pp.z0 - lo.z1).translate((0, 0, lo.z1))
+                            Fs = F - offset(discs, sp.anchor_clearance)
+                        else:
+                            s_["warnings"].append(f"interface {i}: no anchor site (no solid PLA under and over "
+                                                  f"the separator {sp.anchor_diameter:g} mm wide)")
+                    lv.separator = mf.Manifold.extrude(Fs, pp.z0 - lo.z1).translate((0, 0, lo.z1))
             levels.append(lv)
         for i in range(1, len(levels)):
             R = needs_prop(s_["D"][i], s_["T"][i - 1], sp)
@@ -1510,10 +1542,25 @@ def _build_plate(bi, members, local, cls_of, bp, sp, H_layers) -> "BuildPlate":
     return bpl
 
 
-def plate_swaps(stacks) -> int:
-    """Filament swaps of a build plate from the union of every stack's layers (T0 plate / T1 separator).
+def count_swaps(need: dict) -> int:
+    """Tool changes for {layer: set of tools}, in layer order, the way Bambu Studio orders them
+    (measured, docs/stacking-design.md section 4): each layer starts with the filament already loaded
+    and changes once per other filament. A plate / 3 anchored separator layers / plate sequence is
+    {0} {0,1} {1,0} {0,1} {0}: 4 changes per interface (2 without anchors, 2 with 2 anchored layers)."""
+    swaps, cur = 0, None
+    for k in sorted(need):
+        tools = sorted(need[k])
+        if not tools:
+            continue
+        order = ([cur] if cur in tools else []) + [t for t in tools if t != cur]
+        swaps += (len(order) - 1) + (1 if cur is not None and order[0] != cur else 0)
+        cur = order[-1]
+    return swaps
 
-    A layer that needs both filaments counts as 2 swaps; aligned stacks never have one."""
+
+def plan_layer_tools(stacks) -> dict:
+    """{layer: tools} from the plan: 0 in plate layers, 1 in separator layers, 0 too in the separator
+    layers of an interface with anchors."""
     need = defaultdict(set)
     for st in stacks:
         for lv in st.levels:
@@ -1522,15 +1569,14 @@ def plate_swaps(stacks) -> int:
             if lv.index > 0:
                 for k in range(st.levels[lv.index - 1].plate.z1_layers, lv.plate.z0_layers):
                     need[k].add(1)
-    swaps, cur = 0, None
-    for k in sorted(need):
-        tools = sorted(need[k])
-        if cur is not None and cur not in tools:
-            swaps += 1
-        if len(tools) == 2:
-            swaps += 1
-        cur = tools[-1] if len(tools) == 2 else tools[0]
-    return swaps
+                    if lv.anchors is not None and not lv.anchors.is_empty():
+                        need[k].add(0)
+    return need
+
+
+def plate_swaps(stacks) -> int:
+    """Filament swaps of a build plate from the union of every stack's layers (T0 plate / T1 separator)."""
+    return count_swaps(plan_layer_tools(stacks))
 
 
 def _place(chunk, local, cls_of, sp):
@@ -1641,6 +1687,117 @@ def _min_feature(F, clip, sp, w_open=0.4, w_min=0.84, min_area=4.0, merge_dist=2
                 r += 0.2
             extra.append(g)
     return union2d([F] + extra)
+
+
+# ============================================================================ anchors
+ANCHOR_TOL = 0.02        # mm: the anchor disc stays this far inside the solid / separator regions
+ANCHOR_MIN_SEP = 10.0    # mm: two picked sites closer than this are one anchor
+_ANCHOR_CACHE: dict = {}
+
+
+def _to_shapely(cs: mf.CrossSection):
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    outer, holes = [], []
+    for c in cs.to_polygons():
+        if len(c) < 3:
+            continue
+        (outer if _signed_area(c) > 0 else holes).append(Polygon(c).buffer(0))
+    g = unary_union(outer) if outer else Polygon()
+    return g.difference(unary_union(holes)) if holes else g
+
+
+def anchor_solid(lo: mf.Manifold, up: mf.Manifold, lo_top: mf.CrossSection, up_bottom: mf.CrossSection,
+                 lh: float) -> mf.CrossSection:
+    """Where an anchor may stand: the lower plate's top face under the upper plate's bottom face,
+    solid for at least 2 layers into each plate (hollow / lattice plates: not a thin skin over a void)."""
+    z1, z0 = lo.bounding_box()[5], up.bounding_box()[2]
+    return lo_top ^ up_bottom ^ lo.slice(z1 - 2 * lh + 1e-3) ^ up.slice(z0 + 2 * lh - 1e-3)
+
+
+def anchor_sites(solid: mf.CrossSection, F: mf.CrossSection, outline: mf.CrossSection, sp: StackParams) -> list:
+    """Anchor centres (bed xy) for one interface.
+
+    Feasible centres C: the anchor disc lies inside ``solid`` (anchor_solid), inside the separator
+    footprint F and anchor_edge_clearance inside the plate outline. Targets: for every outline corner,
+    the feasible point nearest to it along each of its two edges (a padded side has a site right at
+    the corner; an unpadded edge only at the T-junctions of the crest lands, 42 mm along), plus
+    points every anchor_spacing along edges longer than that. Sites closer than ANCHOR_MIN_SEP merge."""
+    from shapely.geometry import Point, box
+    from shapely.ops import nearest_points
+    r = sp.anchor_diameter / 2
+    C = (offset(solid, -(r + ANCHOR_TOL)) ^ offset(F, -(r + ANCHOR_TOL))
+         ^ offset(outline, -(r + sp.anchor_edge_clearance)))
+    if C.is_empty() or area(C) < 1e-6:
+        return []
+    Cg = _to_shapely(C)
+    if Cg.is_empty:
+        return []
+    # search a hair inside C: a nearest point on C's boundary, rounded, could fall outside it
+    Cin = Cg.buffer(-0.005)
+    Cg = Cin if not Cin.is_empty else Cg
+    x0, y0, x1, y1 = outline.bounds()
+    band = r + sp.anchor_edge_clearance + 3.0
+    edges = {"S": box(x0, y0, x1, y0 + band), "N": box(x0, y1 - band, x1, y1),
+             "W": box(x0, y0, x0 + band, y1), "E": box(x1 - band, y0, x1, y1)}
+    targets = []   # (point, region to search)
+    for cx, ex in ((x0, "W"), (x1, "E")):
+        for cy, ey in ((y0, "S"), (y1, "N")):
+            targets += [((cx, cy), edges[ex]), ((cx, cy), edges[ey])]
+    for name, (a, b, horiz) in {"S": ((x0, y0), (x1, y0), True), "N": ((x0, y1), (x1, y1), True),
+                                "W": ((x0, y0), (x0, y1), False), "E": ((x1, y0), (x1, y1), False)}.items():
+        L = (b[0] - a[0]) if horiz else (b[1] - a[1])
+        k = int(math.ceil(L / sp.anchor_spacing - 1e-9)) if sp.anchor_spacing > 0 else 1
+        for j in range(1, k):
+            t = j / k
+            targets.append(((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])), edges[name]))
+    out = []
+    for (tx, ty), reg in targets:
+        g = Cg.intersection(reg)
+        if g.is_empty:
+            g = Cg   # no site along this edge: the nearest one anywhere
+        q = nearest_points(g, Point(tx, ty))[0]
+        p = (round(float(q.x), 4), round(float(q.y), 4))
+        if not Cg.buffer(1e-3).contains(Point(p)):
+            continue
+        if all(math.hypot(p[0] - o[0], p[1] - o[1]) >= ANCHOR_MIN_SEP for o in out):
+            out.append(p)
+    return out
+
+
+def anchor_disc(p, d: float) -> mf.CrossSection:
+    return mf.CrossSection.circle(d / 2, 24).translate((float(p[0]), float(p[1])))
+
+
+# Tried in order when an interface has no site: partial-cell pieces (21.5 x 21.5 mm on A2L, 42 x 21.5
+# on H2S) have only the 0.45 mm edge lands, no land crossing or T-junction. (edge clearance, diameter)
+ANCHOR_FALLBACKS = ((0.0, None), (0.0, 1.2), (0.0, 0.9))
+
+
+def _interface_anchors(lo: "PlacedPlate", up: "PlacedPlate", T_lo, D_up, F, sp: StackParams) -> tuple:
+    """(anchor centres, diameter, fallback note) of one interface, cached per (pieces, xy placement):
+    every interface of a stack of identical pieces has the same sites. Without a site at
+    anchor_edge_clearance / anchor_diameter, ANCHOR_FALLBACKS are tried (and reported)."""
+    key = (lo.desc.key, lo.flipped, tuple(np.round(lo.matrix[:2, [0, 1, 3]], 6).ravel()),
+           up.desc.key, up.flipped, tuple(np.round(up.matrix[:2, [0, 1, 3]], 6).ravel()),
+           round(lo.z1 - lo.z0, 6), sp, round(area(F), 4))
+    if key in _ANCHOR_CACHE:
+        return _ANCHOR_CACHE[key]
+    solid = anchor_solid(lo.manifold, up.manifold, T_lo, D_up, sp.layer_height)
+    outline = fill_holes(lo.manifold.project()) ^ fill_holes(up.manifold.project())
+    res = (anchor_sites(solid, F, outline, sp), sp.anchor_diameter, None)
+    if not res[0]:
+        for clr, dia in ANCHOR_FALLBACKS:
+            dia = sp.anchor_diameter if dia is None else min(dia, sp.anchor_diameter)
+            pts = anchor_sites(solid, F, outline, replace(sp, anchor_edge_clearance=clr, anchor_diameter=dia))
+            if pts:
+                res = (pts, dia, f"no {sp.anchor_diameter:g} mm site {sp.anchor_edge_clearance:g} mm inside the "
+                                 f"outline: {len(pts)} anchors of {dia:g} mm at the plate edge")
+                break
+    if len(_ANCHOR_CACHE) > 512:
+        _ANCHOR_CACHE.clear()
+    _ANCHOR_CACHE[key] = res
+    return res
 
 
 def needs_prop(D, T, sp) -> mf.CrossSection:
@@ -1819,8 +1976,9 @@ def _estimate(st: Stack, sp: StackParams):
     vs = sum(lv.separator.volume() for lv in st.levels if lv.separator is not None)
     vpp = sum(lv.props_pla.volume() for lv in st.levels if lv.props_pla is not None)
     vpg = sum(lv.props_petg.volume() for lv in st.levels if lv.props_petg is not None)
-    st.volumes = {"plates": vp, "separators": vs, "props_pla": vpp, "props_petg": vpg}
-    st.grams = {"pla": (vp + vpp) * sp.density_pla / 1000.0, "petg": (vs + vpg) * sp.density_petg / 1000.0}
+    va = sum(lv.anchors.volume() for lv in st.levels if lv.anchors is not None)
+    st.volumes = {"plates": vp, "separators": vs, "props_pla": vpp, "props_petg": vpg, "anchors": va}
+    st.grams = {"pla": (vp + vpp + va) * sp.density_pla / 1000.0, "petg": (vs + vpg) * sp.density_petg / 1000.0}
     st.height = max(lv.plate.z1 for lv in st.levels)
-    # separator layers hold only PETG, plate layers only PLA (props follow z): 2 swaps per interface
-    st.swaps = 2 * (st.n - 1)
+    # plate layers PLA, separator layers PETG (+ PLA anchors), props follow z: count_swaps
+    st.swaps = plate_swaps([st])

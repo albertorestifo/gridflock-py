@@ -78,7 +78,9 @@ def test_dod_stacks(dod_plan):
     assert all(st.height / min(st.levels[0].plate.desc.size) <= 3.0 for st in pl.stacks)
     for st in pl.stacks:
         assert st.height == pytest.approx(st.n * 4.2 + (st.n - 1) * 0.6)
-        assert st.swaps == 2 * (st.n - 1)
+        # PLA anchors in all 3 separator layers: each layer starts with the loaded filament,
+        # {0} {0,1} {1,0} {0,1} {0} = 4 changes per interface (measured in Bambu Studio's G-code)
+        assert st.swaps == 4 * (st.n - 1)
         assert all(lv.separator_layers == 3 for lv in st.levels[1:])
         # bed plate upright (whole underside on the bed), every other plate flipped
         assert not st.levels[0].plate.flipped and all(lv.plate.flipped for lv in st.levels[1:])
@@ -88,7 +90,7 @@ def test_dod_stacks(dod_plan):
             assert lv.sep_z1 == pytest.approx(lv.plate.z0)
             assert lv.plate.z0 / 0.2 == pytest.approx(round(lv.plate.z0 / 0.2), abs=1e-9)
     bpl = pl.build_plates[0]
-    assert bpl.swaps == 34
+    assert bpl.swaps == 68
     # the bed has room beside the stacks: the prime tower stands there (prefer_tower_outside), not
     # in a cell column; >= bed_margin from the bed edge, past the stacks' brims
     t = bpl.tower
@@ -212,7 +214,7 @@ def test_first_plate_upright_escape_hatch():
     assert not st.levels[0].plate.flipped and st.levels[1].plate.flipped
     rep = check_plan(pl)
     by = {c["check"]: c for c in rep["stacks"][0]["checks"]}
-    assert by["coverage: D_if − F empty for every non-bed plate"]["status"] == "PASS"
+    assert by["coverage: D_if − (F ∪ anchors) empty for every non-bed plate"]["status"] == "PASS"
 
 
 def test_no_mirror_matrices(dod_plan):
@@ -368,7 +370,7 @@ def test_aspect_splits_strip_on_same_build_plate():
     pl = plan_stacks(p, StackParams(sets=6, **OLD_LAYOUT))
     assert len(pl.build_plates) == 1
     assert sorted(st.n for st in pl.stacks) == [9, 9, 18]       # strip 18 -> 2 x 9 siblings
-    assert pl.build_plates[0].swaps == 34                       # tallest stack sets the swaps
+    assert pl.build_plates[0].swaps == 68                       # tallest stack sets the swaps (anchored)
     for st in pl.stacks:
         assert st.height / min(st.levels[0].plate.desc.size) <= 3.0
     rep = check_plan(pl)
@@ -615,3 +617,130 @@ def test_quarter_mm_pieces_keep_stack_spacing(size, sets):
     pl = plan_stacks(Params.from_dict({**BASE, "plate_size": list(size), "bed_size": [256, 256],
                                        "segment_strategy": "max"}), StackParams(sets=sets))
     assert check_plan(pl)["overall"] == "PASS"
+
+
+# ---------------------------------------------------------------- breakaway PLA anchors
+def test_count_swaps_starts_each_layer_with_loaded_filament():
+    from gridflock.stacking import count_swaps
+    plate, sep, mixed = {0}, {1}, {0, 1}
+    seq = lambda *ls: {k: set(v) for k, v in enumerate(ls)}
+    assert count_swaps(seq(plate, sep, sep, sep, plate)) == 2
+    assert count_swaps(seq(plate, mixed, mixed, mixed, plate)) == 4      # 3 anchored layers
+    assert count_swaps(seq(plate, mixed, mixed, plate)) == 2             # 2 anchored layers: free
+    assert count_swaps(seq(plate, mixed, plate, mixed, mixed, mixed, plate)) == 6
+
+
+def test_dod_anchors(dod_plan, dod_report):
+    from gridflock.stacking import anchor_disc
+    sp = dod_plan.stack_params
+    assert sp.anchors and sp.anchor_diameter == 1.6
+    for st in dod_plan.stacks:
+        bb = st.levels[0].plate.manifold.project().bounds()
+        for lv in st.levels[1:]:
+            lo = st.levels[lv.index - 1].plate
+            assert len(lv.anchor_points) >= 6
+            ab = lv.anchors.bounding_box()
+            assert ab[2] == pytest.approx(lo.z1) and ab[5] == pytest.approx(lv.plate.z0)
+            # the separator is cut where the anchors stand
+            sl = lv.separator.slice((lv.sep_z0 + lv.sep_z1) / 2)
+            for q in lv.anchor_points:
+                assert area(sl ^ anchor_disc(q, 1.4)) < 1e-6
+            # one anchor within 60 mm of every outline corner (unpadded: edge T-junctions 42 mm along)
+            for cx in (bb[0], bb[2]):
+                for cy in (bb[1], bb[3]):
+                    assert min(np.hypot(q[0] - cx, q[1] - cy) for q in lv.anchor_points) < 60
+    by = {c["check"]: c for s in dod_report["stacks"] for c in s["checks"]}
+    assert by["anchors: every interface has PLA anchors"]["status"] == "PASS"
+    assert by["anchors: each spans the separator band and stands on / under plate solid"]["status"] == "PASS"
+    bp = {c["id"]: c for c in dod_report["build_plates"][0]["checks"]}
+    assert bp["B5"]["status"] == "PASS" and bp["B5"]["mixed_layers"] == 17 * 3
+    assert bp["B6"]["status"] == "PASS" and bp["B6"]["swaps"] == 68
+    # anchors are PLA in the "plates" part
+    assert dod_plan.stacks[0].part("plates").volume() > sum(lv.plate.manifold.volume() for lv in dod_plan.stacks[0].levels)
+
+
+def test_anchors_padded_corner_site():
+    # a padded side offers a site right at the corner (about 2.4 mm in from both edges)
+    pl = plan_stacks(Params.from_dict(DOD), StackParams(sets=2))
+    st = next(s for s in pl.stacks if s.levels[0].plate.desc.size == (234.5, 168))
+    out = st.levels[1].plate.manifold.project().bounds()
+    pts = st.levels[1].anchor_points
+    assert any(abs(q[0] - out[2]) < 3 and abs(q[1] - out[1]) < 3 for q in pts)
+    # anchor edge >= anchor_edge_clearance from the outline
+    r = pl.stack_params.anchor_diameter / 2 + pl.stack_params.anchor_edge_clearance
+    assert all(out[0] + r - 1e-3 <= q[0] <= out[2] - r + 1e-3 for q in pts)
+
+
+def test_anchors_off_restores_petg_only_layers():
+    pl = plan_stacks(Params.from_dict(SMALL), StackParams(sets=3, anchors=False))
+    st = pl.stacks[0]
+    assert all(lv.anchors is None and not lv.anchor_points for lv in st.levels)
+    assert st.swaps == 2 * (st.n - 1)
+    rep = check_plan(pl)
+    assert rep["overall"] == "PASS"
+    assert not any(c["id"] == 14 for c in rep["stacks"][0]["checks"])
+
+
+def test_anchor_check_fails_on_missing_or_floating_anchor():
+    import manifold3d as mf
+    from gridflock.stacking import anchor_disc
+    pl = plan_stacks(Params.from_dict(SMALL), StackParams(sets=3))
+    st = pl.stacks[0]
+    assert check_plan(pl)["overall"] == "PASS"
+    lv = st.levels[1]
+    # an anchor moved into a cell opening: nothing under / over it
+    lo = st.levels[0].plate
+    hole = lo.manifold.project().bounds()
+    solid = lo.manifold.slice(lo.z1 - 0.1)
+    q = next((x, y) for x in np.arange(hole[0] + 5, hole[2] - 5, 1.0) for y in np.arange(hole[1] + 5, hole[3] - 5, 1.0)
+             if area(solid ^ anchor_disc((x, y), 1.6)) < 1e-6)
+    lv.anchors = lv.anchors + mf.Manifold.extrude(anchor_disc(q, 1.6), lv.sep_z1 - lv.sep_z0).translate((0, 0, lv.sep_z0))
+    by = {ch["check"]: ch for ch in check_plan(pl)["stacks"][0]["checks"]}
+    assert by["anchors: each spans the separator band and stands on / under plate solid"]["status"] == "FAIL"
+    st.levels[2].anchors, st.levels[2].anchor_points = None, []
+    by = {ch["check"]: ch for ch in check_plan(pl)["stacks"][0]["checks"]}
+    assert by["anchors: every interface has PLA anchors"]["status"] == "FAIL"
+    assert by["anchors: every interface has PLA anchors"]["interfaces_without_anchors"] == [2]
+
+
+def test_anchor_gcode_check(tmp_path):
+    from gridflock.job import anchor_gcode_check
+    pl = plan_stacks(Params.from_dict(SMALL), StackParams(sets=2))
+    bpl = pl.build_plates[0]
+    lv = bpl.stacks[0].levels[1]
+    lines = ["; extruder_offset = 0x2"]
+    for k in range(int(round(lv.sep_z0 / 0.2)) + 1, int(round(lv.sep_z1 / 0.2)) + 1):
+        lines += [f"; Z_HEIGHT: {k * 0.2:.1f}", "T1", "; FEATURE: Sparse infill", "G1 X0 Y0", "G1 X5 Y0 E1", "T0",
+                  "; FEATURE: Outer wall"]
+        for (x, y) in lv.anchor_points:   # G-code coordinates = bed - extruder_offset
+            lines += [f"G1 X{x - 0.6:.3f} Y{y - 2:.3f}", f"G1 X{x + 0.6:.3f} Y{y - 2:.3f} E0.1",
+                      f"G1 X{x + 0.6:.3f} Y{y - 2 + 0.01:.3f} E0.1", f"G1 X{x - 0.6:.3f} Y{y - 2 + 0.01:.3f} E0.1"]
+    g = tmp_path / "a.gcode"
+    g.write_text("\n".join(lines) + "\n")
+    r = anchor_gcode_check(g, bpl, pl.stack_params)
+    assert r["ok"] and r["found"] == r["planned"] == 3 * len(lv.anchor_points)
+    g.write_text("\n".join(l for l in lines if not l.startswith("; extruder_offset")) + "\n")
+    r = anchor_gcode_check(g, bpl, pl.stack_params)    # without the offset the anchors are 2 mm off
+    assert not r["ok"] and r["n_missing"] == r["planned"]
+
+
+def test_anchor_fallback_on_partial_cell_piece():
+    # a half-cell corner piece (0.5 mm padding) has only its 0.45 mm edge lands: no site 1 mm inside
+    # the outline, so the anchors move to the edge, reported (A2L printer matrix, 652 x 316)
+    p = Params.from_dict({**BASE, "plate_size": [652, 316], "bed_size": [330, 320], "segment_strategy": "max",
+                          "remove_bottom_lip": True})
+    pl = plan_stacks(p, StackParams.for_printer("a2l", sets=3))
+    st = next(s for s in pl.stacks if s.levels[0].plate.desc.size == (21.5, 21.5))
+    assert all(lv.anchor_points for lv in st.levels[1:])
+    assert any("at the plate edge" in w for w in st.warnings)
+    assert check_plan(pl)["overall"] == "PASS"
+    # a centred half cell (0.25 mm padding: 0.7 mm lands) fits no anchor at all: a named warning
+    # and check 14 WARN on such a small piece, never a silent drop
+    pl = plan_stacks(Params.from_dict({**BASE, "plate_size": [21.5, 21.5], "bed_size": [256, 256],
+                                       "segment_strategy": "max"}), StackParams(sets=3))
+    st = pl.stacks[0]
+    assert any("no anchor site" in w for w in st.warnings)
+    rep = check_plan(pl)
+    by = {c["check"]: c for c in rep["stacks"][0]["checks"]}
+    assert by["anchors: every interface has PLA anchors"]["status"] == "WARN"
+    assert rep["overall"] == "PASS"

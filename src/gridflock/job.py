@@ -555,6 +555,59 @@ def interface_support(path, tol: float = INTERFACE_TOL, top: int = 5) -> dict:
     return out
 
 
+ANCHOR_MIN_T0_MM = 2.0   # mm of T0 extrusion centreline within an anchor's radius per separator layer
+                         # (measured: 4.76 mm, outer + inner wall loop of a 1.6 mm anchor)
+
+
+def anchor_gcode_check(path, bpl, sp) -> dict:
+    """Every planned anchor is printed: in each of its separator layers, at least ANCHOR_MIN_T0_MM of T0
+    (PLA) extrusion lies within the anchor radius of its planned centre (bed coordinates; the G-code
+    is shifted back by the machine's extruder_offset). Matched by position, not by feature name."""
+    want = {}   # rounded z -> [(x, y, r)]
+    lh = sp.layer_height
+    n_planned = 0
+    for st in bpl.stacks:
+        for lv in st.levels[1:]:
+            if not lv.anchor_points:
+                continue
+            k0 = int(round(lv.sep_z0 / lh))
+            k1 = int(round(lv.sep_z1 / lh))
+            for k in range(k0 + 1, k1 + 1):
+                r_ = (lv.anchor_diameter or sp.anchor_diameter) / 2
+                want.setdefault(round(k * lh, 3), []).extend((x, y, r_) for x, y in lv.anchor_points)
+                n_planned += len(lv.anchor_points)
+    off = (0.0, 0.0)
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("; extruder_offset = "):
+                off = tuple(float(v) for v in line.split("=", 1)[1].split(",")[0].strip().lower().split("x"))
+                break
+    found, missing, worst = 0, [], math.inf
+    seen = set()
+    for z, segs in _layers(path):
+        zk = round(z, 3)
+        if zk not in want or zk in seen:
+            continue
+        seen.add(zk)
+        t0 = [s for s in segs if s[0] == 0]
+        if t0:
+            idx, px, py, L, n = _sample(t0, 0.05)
+            px, py = px + off[0], py + off[1]
+            step = L[idx] / np.maximum(n[idx] - 1, 1)
+        for (x, y, r) in want[zk]:
+            mm = float(step[(px - x) ** 2 + (py - y) ** 2 <= r * r].sum()) if t0 else 0.0
+            worst = min(worst, mm)
+            # a 0.9 mm fallback anchor is one wall loop, about 1.6 mm of centreline
+            if mm >= min(ANCHOR_MIN_T0_MM, 0.6 * math.pi * 2 * r):
+                found += 1
+            else:
+                missing.append([zk, round(x, 2), round(y, 2), round(mm, 2)])
+    missing += [[z, round(p[0], 2), round(p[1], 2), 0.0] for z in sorted(set(want) - seen) for p in want[z]]
+    return {"planned": n_planned, "found": found, "missing": missing[:10], "n_missing": len(missing),
+            "min_t0_mm": None if worst == math.inf else round(worst, 2), "min_required_mm": ANCHOR_MIN_T0_MM,
+            "ok": len(missing) == 0 and found == n_planned}
+
+
 def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None, expect_brim=True) -> dict:
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -577,22 +630,28 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None,
             for lv in st.levels:
                 if lv.index > 0:
                     bands.append((lv.sep_z0, lv.sep_z1, 1))
+                    if lv.anchors is not None and not lv.anchors.is_empty():
+                        bands.append((lv.sep_z0, lv.sep_z1, 0))   # PLA anchors in the separator layers
                 bands.append((lv.plate.z0, lv.plate.z1, 0))
-        wrong, unknown, mixed = [], [], []
+        wrong, unknown, mixed, mixed_unplanned = [], [], [], []
         sep_layers = plate_layers = 0
         for z, tools in sorted(a["obj_tools"].items()):
+            want = sorted({b[2] for b in bands if b[0] + 1e-6 < z <= b[1] + 1e-6})
             if len(tools) > 1:
                 mixed.append(z)
-            want = sorted({b[2] for b in bands if b[0] + 1e-6 < z <= b[1] + 1e-6})
+                if want != [0, 1]:
+                    mixed_unplanned.append(z)
             if not want:
                 unknown.append(z)
                 continue
             if tools != want:
                 wrong.append({"z": z, "tools": tools, "expected": want})
-            if want == [1]:
+            if 1 in want:
                 sep_layers += 1
             else:
                 plate_layers += 1
+        expect_mixed = sum(1 for z in a["obj_tools"]
+                           if sorted({b[2] for b in bands if b[0] + 1e-6 < z <= b[1] + 1e-6}) == [0, 1])
         tall = max(bpl.stacks, key=lambda st: st.n)
         sep_vol = sum(st.volumes.get("separators", 0.0) + st.volumes.get("props_petg", 0.0) for st in bpl.stacks)
         tb = a["tower_bbox"]
@@ -628,7 +687,9 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None,
             "separator_layers_T1": sep_layers, "plate_layers_T0": plate_layers,
             "expected_separator_layers": sum(lv.separator_layers for lv in tall.levels[1:]),
             "expected_plate_layers": sum(lv.plate.z1_layers - lv.plate.z0_layers for lv in tall.levels),
-            "layers_with_wrong_tool": wrong[:10], "n_wrong": len(wrong), "layers_with_mixed_tools": mixed[:10],
+            "layers_with_wrong_tool": wrong[:10], "n_wrong": len(wrong),
+            "layers_with_mixed_tools": len(mixed), "expected_mixed_layers": expect_mixed,
+            "mixed_layers_not_anchored": mixed_unplanned[:10],
             "layers_outside_bands": unknown[:10],
             "toolchanges": len(a["toolchanges"]), "expected_toolchanges": bpl.swaps,
             "tower_bbox_incl_brim": [round(v, 2) for v in tb],
@@ -652,9 +713,13 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None,
             "bridges": bridge_summary(g, plan.stack_params.max_bridge),
             # separator on plate / plate on separator layers print onto a closed surface
             "interfaces": interface_support(g),
+            # PLA anchors printed (T0) at every planned XY in every separator layer
+            "anchors": anchor_gcode_check(g, bpl, plan.stack_params),
         })
     ok = res["returncode"] == 0 and all(
-        p.get("gcode") and p["n_wrong"] == 0 and not p["layers_with_mixed_tools"] and not p["layers_outside_bands"]
+        p.get("gcode") and p["n_wrong"] == 0 and not p["mixed_layers_not_anchored"]
+        and p["layers_with_mixed_tools"] == p["expected_mixed_layers"] and not p["layers_outside_bands"]
+        and p["anchors"]["ok"]
         and p["toolchanges"] == p["expected_toolchanges"] and p["tower_within_keepout_minus_clearance"] is not False
         and p["extrusion_on_bed"] and p["extrusions_in_keepout_zones"] == 0
         and p["extrusion_edge_gap_mm"] >= p["extrusion_edge_gap_min_mm"] - 0.05

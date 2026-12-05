@@ -402,10 +402,14 @@ def _stack_nodes(e: Entry, si: int) -> list:
             nodes.append((f"separator:{below}@{si}", _tm(sep),
                           {"level": below, "z0": _r(lv.sep_z0, 4), "z1": _r(lv.sep_z1, 4),
                            "layers": lv.separator_layers, "stack": si}))
-        if lv.props_pla is not None and not lv.props_pla.is_empty():
-            bb = lv.props_pla.bounding_box()
-            nodes.append((f"prop:{below}@{si}", _tm(lv.props_pla),
-                          {"level": below, "z0": _r(bb[2], 4), "z1": _r(bb[5], 4), "stack": si}))
+        # PLA props and the breakaway PLA anchors through the separator: both PLA between the plates
+        pla = [m for m in (lv.props_pla, lv.anchors) if m is not None and not m.is_empty()]
+        if pla:
+            m = pla[0] if len(pla) == 1 else pla[0] + pla[1]
+            bb = m.bounding_box()
+            nodes.append((f"prop:{below}@{si}", _tm(m),
+                          {"level": below, "z0": _r(bb[2], 4), "z1": _r(bb[5], 4), "stack": si,
+                           "anchors": len(lv.anchor_points)}))
     return nodes
 
 

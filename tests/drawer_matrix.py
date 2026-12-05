@@ -20,6 +20,8 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
+ANCHOR_AREA_MAX = 60.0    # mm2 (30 anchors of 1.6 mm): more PLA than this just below a down face = inside a plate, not on anchors
+
 DRAWERS = {
     "alex-5drawer": [296, 522],
     "alex-9drawer": [296, 430],
@@ -33,17 +35,26 @@ SETS = [1, 6]
 OUT = Path("out/matrix")
 
 
-def coverage(stl_dir):
+def coverage(stl_dir, plan=None):
     """Down-facing plate triangles above the bed whose downward ray does not reach a separator.
 
     Returns (uncovered, internal_bridges): a ray that first hits PLA of the SAME plate (by z: at or above that plate's bottom; e.g. the
     closed skin over a hollow core, above the core's 2-layer tip cap) is an internal PLA bridge
     inside one plate - printable, no PETG involved - and is counted separately; a ray that hits a
-    lower plate or nothing is uncovered (PLA would weld to PLA / print in air)."""
+    lower plate or nothing is uncovered (PLA would weld to PLA / print in air).
+    plan (the job report's plan summary): only its stacks are read (stale STLs of an earlier run in
+    the same folder are skipped), and faces on its breakaway anchors count as covered."""
     fs = sorted(glob.glob(f"{stl_dir}/*.stl"))
     worst = 0
     bridges = 0
-    for stack in sorted({Path(f).name.split("_0")[0] for f in fs}):
+    anchors = {}
+    names = {Path(f).name.split("_0")[0] for f in fs}
+    if plan is not None:
+        names &= {st["name"] for st in plan["stacks"]}
+        for st in plan["stacks"]:
+            dias = st.get("anchor_diameters") or [st.get("anchor_diameter") or 0.0] * len(st.get("anchor_points", []))
+            anchors[st["name"]] = [(q[0], q[1], d / 2) for pts, d in zip(st.get("anchor_points", []), dias) for q in pts]
+    for stack in sorted(names):
         P = trimesh.load([f for f in fs if Path(f).name.startswith(stack) and "plates" in f][0])
         sep = [f for f in fs if Path(f).name.startswith(stack) and "separators" in f]
         c = P.triangles_center
@@ -57,17 +68,39 @@ def coverage(stl_dir):
         # with no plate material just below it. STL plate meshes are not reliably connected after
         # float32 export, so "same plate" is decided by z, not topology.
         hz = sorted(set(np.round(c[P.face_normals[:, 2] < -0.99, 2], 4)))
-        z0s = np.array(sorted({float(P.bounds[0][2])} | {z for z in hz if P.section((0, 0, 1), (0, 0, z - 0.01)) is None}))
+        # (the breakaway anchors are in the plates mesh: a plate bottom has at most the anchors'
+        # few mm2 of PLA just below it, a plate interior its whole cross-section)
+        def below_area(z):
+            sec = P.section((0, 0, 1), (0, 0, z - 0.01))
+            if sec is None:
+                return 0.0
+            planar, _ = sec.to_2D()
+            return float(planar.area)
+        z0s = np.array(sorted({float(P.bounds[0][2])} | {z for z in hz if below_area(z) < ANCHOR_AREA_MAX}))
         sep_z = np.full(len(o), -np.inf)
         if sep:
             S = trimesh.load(sep[0])
             sl, sr, _ = S.ray.intersects_location(o, d, multiple_hits=False)
             sep_z[sr] = sl[:, 2]
+            # trimesh's ray-triangle test misses a ray lying exactly on a triangle edge (the anchor
+            # holes re-triangulate the separator: maximera 60 hollow, y = 97.000 on an edge, 0.8 mm
+            # inside the separator): retry those rays moved by a micron
+            miss = np.nonzero(sep_z == -np.inf)[0]
+            if len(miss):
+                ml, mr, _ = S.ray.intersects_location(o[miss] + [1.3e-3, 0.7e-3, 0], d[miss], multiple_hits=True)
+                if len(mr):
+                    np.maximum.at(sep_z, miss[mr], np.asarray(ml).reshape(-1, 3)[:, 2])
         own_z0 = z0s[np.searchsorted(z0s, c[idx, 2] + 1e-6, side="right") - 1]
         loc, ray_i, _ = P.ray.intersects_location(o, d, multiple_hits=False)
         plate_z = np.full(len(o), -np.inf)
         plate_z[ray_i] = loc[:, 2]
-        covered = (sep_z > -np.inf) & (sep_z >= plate_z - 1e-6)
+        # a face resting on a breakaway PLA anchor is held by the anchor, by design
+        # (decided by xy against the planned anchor centres: rays started inside the fused float32
+        # anchor columns are not reliable)
+        on_anchor = np.zeros(len(o), dtype=bool)
+        for qx, qy, qr in anchors.get(stack, []):
+            on_anchor |= np.hypot(c[idx, 0] - qx, c[idx, 1] - qy) <= qr + 0.05
+        covered = ((sep_z > -np.inf) & (sep_z >= plate_z - 1e-6)) | on_anchor
         internal = ~covered & (plate_z >= own_z0 - 1e-6)
         bridges += int(internal.sum())
         worst += int((~covered & ~internal).sum())
@@ -111,7 +144,7 @@ def run(case, do_slice):
         "max_aspect": max(st.get("aspect", 0) for st in plan["stacks"]),
         "swaps": [b["swaps"] for b in plan["build_plates"]],
         "tower_in_cell": [bool(b["tower"] and b["tower"].get("inside_cell")) for b in plan["build_plates"]],
-        **dict(zip(("uncovered_down_faces", "internal_bridge_faces"), coverage(OUT / f"{name}-stl"))),
+        **dict(zip(("uncovered_down_faces", "internal_bridge_faces"), coverage(OUT / f"{name}-stl", plan))),
         "seconds": round(time.time() - t, 1),
     }
 

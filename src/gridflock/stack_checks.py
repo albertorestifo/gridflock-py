@@ -14,12 +14,13 @@ import manifold3d as mf
 import numpy as np
 
 from .geometry import build_segment
-from .stacking import (OUTLINE_TOL, Stack, StackPlan, apply_m, plate_body, mesh_arrays, area, closing, face_regions,
-                       fill_holes,
+from .stacking import (OUTLINE_TOL, Stack, StackPlan, apply_m, plate_body, mesh_arrays, area, closing, count_swaps,
+                       face_regions, fill_holes,
                        horizontal_faces, offset, union2d)
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 VOL_TOL = 1e-3      # mm^3
+ANCHOR_SMALL_PIECE = 42.0   # mm: pieces under one cell both ways may go unanchored (check 14 WARN)
 AREA_TOL = 1e-2     # mm^2
 Z_TOL = 1e-6        # mm
 
@@ -136,7 +137,16 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
             continue
         for i in range(len(levels)):
             worst_props = max(worst_props, _vol_inter(plates[i], pr))
+    anchors = [lv.anchors if (lv.anchors is not None and not lv.anchors.is_empty()) else None for lv in levels]
+    worst_anchor = 0.0
+    for j, an in enumerate(anchors):
+        if an is None:
+            continue
+        worst_anchor = max(worst_anchor, _vol_inter(an, seps[j]), _vol_inter(an, props_petg[j]),
+                           *(_vol_inter(an, plates[i]) for i in (j - 1, j)))
     rep.add(1, "vol(plates ∩ separator) = 0", PASS if worst < VOL_TOL else FAIL, max_overlap_mm3=worst)
+    rep.add(1, "vol(anchors ∩ separator / plates) = 0 (anchors only touch the plates)",
+            PASS if worst_anchor < VOL_TOL else FAIL, max_overlap_mm3=worst_anchor)
     rep.add(1, "vol(plates ∩ props) = 0", PASS if worst_props < VOL_TOL else FAIL, max_overlap_mm3=worst_props)
 
     # ---- 2. plate gaps (z) and prop clearance (xy)
@@ -168,9 +178,10 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
         Tsup.append(union2d([Tm[i - 1]] + extra) if i > 0 else mf.CrossSection())
 
     # ---- 3. coverage
-    uncovered = [area(Dm[i] - Fm[i]) for i in range(1, len(levels))]
+    Am = [_anchor_footprint(lv) for lv in levels]
+    uncovered = [area(Dm[i] - (Fm[i] + Am[i])) for i in range(1, len(levels))]
     worst_unc = max(uncovered) if uncovered else 0.0
-    rep.add(3, "coverage: D_if − F empty for every non-bed plate", PASS if worst_unc < AREA_TOL else FAIL,
+    rep.add(3, "coverage: D_if − (F ∪ anchors) empty for every non-bed plate", PASS if worst_unc < AREA_TOL else FAIL,
             max_uncovered_mm2=worst_unc)
 
     # ---- 4. no internal down faces
@@ -292,7 +303,7 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
             contact_mm2=contact, footprint_mm2=area(plates[0].project()), min_bed_contact=sp.min_bed_contact)
 
     # ---- 9. height and footprint
-    every = [m for m in plates + seps + props_pla + props_petg if m is not None and not m.is_empty()]
+    every = [m for m in plates + seps + props_pla + props_petg + anchors if m is not None and not m.is_empty()]
     allbb = np.array([_bbox(m) for m in every])
     lo, hi = allbb[:, :3].min(axis=0), allbb[:, 3:].max(axis=0)
     rep.add(9, "height ≤ max_height", PASS if hi[2] <= sp.max_height + Z_TOL else FAIL,
@@ -366,6 +377,45 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
     rep.add(11, "plates are rigid copies of build_segment (det = +1, XOR = 0)",
             PASS if (not mirrored and xor < VOL_TOL) else FAIL, max_xor_mm3=xor, mirrored_levels=mirrored)
 
+    # ---- 14. anchors: PLA columns fused to solid PLA of both plates, at every interface
+    if sp.anchors:
+        missing, tiny, bad, counts = [], [], [], []
+        for i in range(1, len(levels)):
+            r = (levels[i].anchor_diameter or sp.anchor_diameter) / 2
+            an = anchors[i]
+            counts.append(len(levels[i].anchor_points))
+            if an is None:
+                # a piece under one full cell both ways (e.g. a 21.5 mm centred half cell: 0.7 mm
+                # edge lands only) can have no site for even the 0.9 mm fallback; it barely curls:
+                # warning. A long narrow strip (24.5 x 252) does curl: still a failure
+                small = any(max(levels[k].plate.desc.size) < ANCHOR_SMALL_PIECE for k in (i - 1, i))
+                (tiny if small else missing).append(i)
+                continue
+            lo_z1, up_z0 = pbb[i - 1][5], pbb[i][2]
+            below = plates[i - 1].slice(lo_z1 - lh / 2)          # plate solid under the anchor
+            above = plates[i].slice(up_z0 + lh / 2)              # plate solid over the anchor
+            for comp in an.decompose():
+                cb = _bbox(comp)
+                foot = comp.slice((cb[2] + cb[5]) / 2)
+                a = area(foot)
+                c = [round((cb[0] + cb[3]) / 2, 3), round((cb[1] + cb[4]) / 2, 3)]
+                why = []
+                if abs(cb[2] - lo_z1) > Z_TOL or abs(cb[5] - up_z0) > Z_TOL:
+                    why.append(f"z {cb[2]:.3f}-{cb[5]:.3f} is not the separator band {lo_z1:.3f}-{up_z0:.3f}")
+                if a < 0.9 * math.pi * r * r:
+                    why.append(f"footprint {a:.2f} mm2")
+                for name, sol in (("below", below), ("above", above)):
+                    miss = area(foot - sol)
+                    if miss > 0.01 * a:
+                        why.append(f"{miss:.2f} mm2 not on plate solid {name}")
+                if why:
+                    bad.append({"interface": i, "centre": c, "why": why})
+        rep.add(14, "anchors: every interface has PLA anchors", FAIL if missing else (WARN if tiny else PASS),
+                interfaces_without_anchors=missing[:20], small_piece_interfaces_without_anchors=tiny[:20], anchors_per_interface_min=min(counts) if counts else 0,
+                anchors_per_interface_max=max(counts) if counts else 0, total=sum(counts))
+        rep.add(14, "anchors: each spans the separator band and stands on / under plate solid",
+                PASS if not bad else FAIL, bad=bad[:10], n_bad=len(bad), diameter=sp.anchor_diameter)
+
     # ---- 13. stability: aspect (warning only)
     if sp.max_stack_aspect and sp.max_stack_aspect > 0:
         fb = union2d([m.project() for m in plates]).bounds()
@@ -401,7 +451,7 @@ def layer_tools(stacks) -> dict:
             lh = (lv.plate.z1 - lv.plate.z0) / max(lv.plate.z1_layers - lv.plate.z0_layers, 1)
             for k in range(int(round(bb[2] / lh)), int(round(bb[5] / lh))):
                 need[k].add(0)
-            for m, tool in ((lv.separator, 1), (lv.props_petg, 1), (lv.props_pla, 0)):
+            for m, tool in ((lv.separator, 1), (lv.props_petg, 1), (lv.props_pla, 0), (lv.anchors, 0)):
                 if m is None or m.is_empty():
                     continue
                 for comp in m.decompose():      # one z band per component
@@ -485,24 +535,38 @@ def check_build_plate(bpl, plan: StackPlan) -> dict:
                 PASS if (hit < 1e-6 and hit_k < 1e-6 and in_bed and brim_hit < 1e-6) else FAIL, overlap_mm2=hit,
                 keepout_overlap_mm2=hit_k, brim_overlap_mm2=brim_hit, edge_gap=edge,
                 inside_cell=t.inside, host=t.host, corner=[round(v, 3) for v in t.corner])
-    # interfaces aligned: no layer needs both filaments; swaps from the union of layers
+    # interfaces aligned: the only layers needing both filaments are the separator layers of anchored
+    # interfaces (PLA anchors in the PETG); swaps from the union of layers
     need = layer_tools(stacks)
     mixed = sorted(k for k, v in need.items() if len(v) > 1)
-    swaps, cur = 0, None
-    for k in sorted(need):
-        tl = sorted(need[k])
-        if cur is not None and cur not in tl:
-            swaps += 1
-        if len(tl) == 2:
-            swaps += 1
-        cur = tl[-1]
-    nmax = max(st.n for st in stacks)
-    rep.add("B5", "stacks share the layer grid: no layer needs both filaments", PASS if not mixed else FAIL,
-            mixed_layers=mixed[:10])
-    rep.add("B6", "swaps per build plate = 2·(N_max − 1) (union of interface z)",
-            PASS if (swaps == 2 * (nmax - 1) and swaps == bpl.swaps) else FAIL,
-            swaps=swaps, expected=2 * (nmax - 1), planned=bpl.swaps)
+    anchored = set()
+    for st in stacks:
+        for lv in st.levels[1:]:
+            if lv.anchors is not None and not lv.anchors.is_empty():
+                lo = st.levels[lv.index - 1].plate
+                anchored |= set(range(lo.z1_layers, lv.plate.z0_layers))
+    stray = [k for k in mixed if k not in anchored]
+    rep.add("B5", "stacks share the layer grid: only anchored separator layers need both filaments",
+            PASS if not stray and set(mixed) == anchored else FAIL,
+            mixed_layers=len(mixed), anchored_layers=len(anchored), unexpected_mixed=stray[:10],
+            anchored_without_pla=sorted(anchored - set(mixed))[:10])
+    swaps = count_swaps(need)
+    # closed form for the tallest stack: per interface 2 changes, with anchors in n separator layers
+    # n + (n odd) (each layer starts with the loaded filament: 3 layers -> 4, 2 -> 2)
+    tall = max(stacks, key=lambda st: st.n)
+    formula = sum((lv.separator_layers + lv.separator_layers % 2)
+                  if (lv.anchors is not None and not lv.anchors.is_empty()) else 2 for lv in tall.levels[1:])
+    rep.add("B6", "swaps per build plate = Σ interfaces (2, anchored: n_sep + n_sep mod 2) (union of layer tools)",
+            PASS if (swaps == formula and swaps == bpl.swaps) else FAIL,
+            swaps=swaps, expected=formula, planned=bpl.swaps)
     return {"index": bpl.index, "status": rep.status, "stacks": [st.name for st in stacks], "checks": rep.items}
+
+
+def _anchor_footprint(lv) -> mf.CrossSection:
+    if lv.anchors is None or lv.anchors.is_empty():
+        return mf.CrossSection()
+    bb = _bbox(lv.anchors)
+    return lv.anchors.slice((bb[2] + bb[5]) / 2)
 
 
 def _tower_edge_gap(t, sp) -> float:
