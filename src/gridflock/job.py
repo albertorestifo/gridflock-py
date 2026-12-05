@@ -42,8 +42,8 @@ from .stack_checks import check_plan
 from .stacking import StackParams, StackPlan, mesh_arrays, plan_custom_stack, plan_stacks
 
 BAMBU_CLI = "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio"
-# Plates cover (nearly) the whole bed: a brim would leave it; the bed plate is upright instead
-# (StackParams.first_plate_upright: its whole underside on the bed).
+# The bed plate is upright (StackParams.first_plate_upright: its whole underside on the bed) and gets
+# an outer-only brim of StackParams.brim_width against corner lift; bed_margin keeps room for it.
 # interface_shells: Bambu treats the faces a plate shares with the separator above / below as
 # internal (same object), so a plate's last layers under a separator got only 12 % sparse infill and
 # the separator's first PETG layer printed onto open infill (loose PETG loops on the adhoc 480 x 504
@@ -94,6 +94,13 @@ def _part(name, man, filament, settings=None, subtype="normal_part"):
     return ex.Part(name, v, f, filament, dict(settings) if settings else None, subtype)
 
 
+def object_settings_for(sp: StackParams) -> dict:
+    out = dict(DEFAULT_OBJECT_SETTINGS)
+    if sp.brim_width > 0:
+        out.update({"brim_type": "outer_only", "brim_width": f"{sp.brim_width:g}", "brim_object_gap": "0"})
+    return out
+
+
 def stack_objects(plan: StackPlan, object_settings=None) -> list:
     objs = []
     plate_set = plate_settings(plan)
@@ -110,7 +117,7 @@ def stack_objects(plan: StackPlan, object_settings=None) -> list:
         band = st.part("padding_band")
         if band is not None and not band.is_empty():
             parts.append(_part("padding_band", band, 1, PADDING_BAND_SETTINGS, "modifier_part"))
-        objs.append(ex.StackObject(st.name, parts, settings=dict(object_settings or DEFAULT_OBJECT_SETTINGS),
+        objs.append(ex.StackObject(st.name, parts, settings=dict(object_settings or object_settings_for(plan.stack_params)),
                                    absolute_xy=True))  # vertices are bed coordinates of its build plate
     return objs
 
@@ -180,6 +187,8 @@ def analyse_gcode(path, zones=()) -> dict:
     toolchanges = []
     header = {}
     ext_bbox = [1e9, 1e9, -1e9, -1e9]
+    brim_layers = defaultdict(int)   # (z, tool) -> Brim extrusion moves
+    brim_segs = []                   # Brim extrusion moves in bed coordinates
     in_zones = 0
     zones = [tuple(float(v) for v in z) for z in zones]
     off = (0.0, 0.0)
@@ -227,6 +236,9 @@ def analyse_gcode(path, zones=()) -> dict:
                         if (max(x, nx) > z0 and min(x, nx) < z2 and max(y, ny) > z1_ and min(y, ny) < z3):
                             in_zones += 1
                             break
+                if feat == "Brim":
+                    brim_layers[(z, tool)] += 1
+                    brim_segs.append((x + off[0], y + off[1], nx + off[0], ny + off[1]))
                 if feat in ("Prime tower", "Wipe tower"):
                     tower[0] = min(tower[0], x, nx)
                     tower[1] = min(tower[1], y, ny)
@@ -244,7 +256,8 @@ def analyse_gcode(path, zones=()) -> dict:
     return {"obj_tools": {k: sorted(v) for k, v in obj_tools.items()}, "tower_bbox": tower, "extruder_offset": off,
             "features_by_tool": {t: dict(f) for t, f in feat_by_tool.items()},
             "object_filament_mm3": {t: e * math.pi * 0.875 ** 2 for t, e in e_by_tool.items()},
-            "toolchanges": toolchanges, "header": header, "extrusion_bbox": ext_bbox, "extrusions_in_zones": in_zones}
+            "toolchanges": toolchanges, "header": header, "extrusion_bbox": ext_bbox, "extrusions_in_zones": in_zones,
+            "brim_layers": dict(brim_layers), "brim_segments": brim_segs}
 
 
 # ---------------------------------------------------------------------------- bridge gate
@@ -542,7 +555,7 @@ def interface_support(path, tol: float = INTERFACE_TOL, top: int = 5) -> dict:
     return out
 
 
-def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None) -> dict:
+def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None, expect_brim=True) -> dict:
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     r = subprocess.run([cli, "--slice", "0", "--outputdir", str(outdir), str(threemf)],
@@ -595,6 +608,20 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None)
         eb = a["extrusion_bbox"]
         W, D = sp_.bed_size
         on_bed = eb[0] >= -1e-3 and eb[1] >= -1e-3 and eb[2] <= W + 1e-3 and eb[3] <= D + 1e-3
+        # every printed (non-"Custom": purge line, wipes) extrusion keeps bed_margin - brim_width - 1
+        # mm from the bed edge (corner lift on plates 2 mm from the edge); 0 when that is negative
+        edge_gap = float(min(eb[0], eb[1], W - eb[2], D - eb[3]))
+        edge_min = max(0.0, sp_.bed_margin - sp_.brim_width - 1.0)
+        # brim: first layer only, PLA only (filament 1 = T0), never in the tower's keep-out
+        first_z = min(a["obj_tools"]) if a["obj_tools"] else None
+        brim_bad = sorted({f"z{z:g} T{tl}" for (z, tl) in a["brim_layers"] if z != first_z or tl != 0})
+        brim_in_tower = 0
+        if t is not None and a["brim_segments"]:
+            k = t.keepout.bounds()
+            bs = np.array(a["brim_segments"])
+            for px, py in ((bs[:, 0], bs[:, 1]), (bs[:, 2], bs[:, 3]), ((bs[:, 0] + bs[:, 2]) / 2, (bs[:, 1] + bs[:, 3]) / 2)):
+                brim_in_tower += int(((px > k[0]) & (px < k[2]) & (py > k[1]) & (py < k[3])).sum())
+        want_brim = sp_.brim_width > 0 and expect_brim
         res["plates"].append({
             "build_plate": pi, "stacks": names, "gcode": str(g),
             "max_object_z": max(a["obj_tools"]) if a["obj_tools"] else None, "expected_height": bpl.height,
@@ -609,6 +636,10 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None)
             "tower_inside_cell": None if t is None else t.inside, "tower_host": None if t is None else t.host,
             "tower_within_keepout_minus_clearance": tower_ok,
             "extrusion_bbox": [round(v, 2) for v in eb], "extrusion_on_bed": on_bed,
+            "extrusion_edge_gap_mm": round(edge_gap, 2), "extrusion_edge_gap_min_mm": edge_min,
+            "brim_moves_by_layer_tool": {f"z{z:g} T{tl}": n for (z, tl), n in sorted(a["brim_layers"].items())},
+            "brim_off_first_layer_or_tool": brim_bad, "brim_in_tower_keepout": brim_in_tower,
+            "brim_present": bool(a["brim_layers"]) if want_brim else None,
             "keepout_zones": [list(z) for z in sp_.keepouts], "extrusions_in_keepout_zones": a["extrusions_in_zones"],
             "gcode_header": a["header"],
             # separators must be a solid film. Bambu labels 100 % infill "Sparse infill" too, so the
@@ -626,11 +657,15 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None)
         p.get("gcode") and p["n_wrong"] == 0 and not p["layers_with_mixed_tools"] and not p["layers_outside_bands"]
         and p["toolchanges"] == p["expected_toolchanges"] and p["tower_within_keepout_minus_clearance"] is not False
         and p["extrusion_on_bed"] and p["extrusions_in_keepout_zones"] == 0
+        and p["extrusion_edge_gap_mm"] >= p["extrusion_edge_gap_min_mm"] - 0.05
+        and not p["brim_off_first_layer_or_tool"] and p["brim_in_tower_keepout"] == 0
+        and p["brim_present"] is not False
         and (p.get("separator_fill_ratio") is None or p["separator_fill_ratio"] >= 0.88)
         and abs((p["max_object_z"] or 0) - p["expected_height"]) < lh / 2
         and p["bridges"]["ok"]   # no Bridge / floating-shell line > max_bridge without support below
         and p["interfaces"]["ok"]   # no extrusion of an interface layer > INTERFACE_TOL off the layer below
         for p in res["plates"])
+    ok = ok and not res["conflicts"]   # Bambu's "gcode path conflicts" (tower / brim / object)
     res["overall"] = "PASS" if ok else "FAIL"
     return res
 
@@ -700,7 +735,9 @@ def run_job(cfg: dict, base_dir=".", do_slice=None) -> dict:
                          "prime_tower_xy": [None if t is None else [round(v, 4) for v in t] for t in written["tower_xy"]],
                          "prime_tower_width": sp.tower_width, "prime_tower_brim_width": sp.tower_brim}
     if do_slice if do_slice is not None else cfg.get("slice", False):
-        sl = verify_slice(plan, path3mf, out / f"{name}-slice")
+        osets = (cfg.get("export") or {}).get("object_settings")
+        sl = verify_slice(plan, path3mf, out / f"{name}-slice",
+                          expect_brim=osets is None or osets.get("brim_type", "no_brim") != "no_brim")
         (out / f"{name}-slice.json").write_text(json.dumps(sl, indent=1, default=str))
         report["slice"] = {"overall": sl["overall"], "file": str(out / f"{name}-slice.json")}
     (out / f"{name}-checks.json").write_text(json.dumps(report, indent=1, default=str))

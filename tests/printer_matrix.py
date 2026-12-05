@@ -60,6 +60,8 @@ def run_case(pid, kind, cfg, do_slice):
             "tower_bbox": p["tower_bbox_incl_brim"], "tower_keepout": p["tower_keepout"],
             "tower_ok": p["tower_within_keepout_minus_clearance"],
             "extrusion_bbox": p["extrusion_bbox"], "on_bed": p["extrusion_on_bed"],
+            "edge_gap": p.get("extrusion_edge_gap_mm"), "brim": p.get("brim_moves_by_layer_tool"),
+            "brim_in_tower": p.get("brim_in_tower_keepout"),
             "keepout_zones": p["keepout_zones"], "in_zones": p["extrusions_in_keepout_zones"],
             "bridges_ok": p["bridges"]["ok"],
             "bridge_max_span": max([v["max_span_mm"] for k in ("bridge", "floating")

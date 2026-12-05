@@ -18,7 +18,7 @@ uv run gridflock-web            # configurator at http://127.0.0.1:8765
 uv run gridflock-stack jobs/dod.json --slice   # build + check + slice a job
 ```
 
-`--slice` needs Bambu Studio installed at `/Applications/BambuStudio.app`. It slices the generated 3MF with the Bambu Studio CLI and checks the G-code. It checks that separator layers print only with filament 2, that the number of tool changes is as expected, that the prime tower lands where it was placed, that every extrusion is on the bed and outside the printer's keep-out zones, that no bridge spans more than 6 mm unsupported, and that every separator layer printed on a plate (and every plate layer printed on a separator) lies on a closed surface: no stretch of extrusion longer than 1 mm without the layer below under it.
+`--slice` needs Bambu Studio installed at `/Applications/BambuStudio.app`. It slices the generated 3MF with the Bambu Studio CLI and checks the G-code. It checks that separator layers print only with filament 2, that the number of tool changes is as expected, that the prime tower lands where it was placed, that every extrusion is on the bed and outside the printer's keep-out zones, that every printed extrusion keeps `bed_margin − brim_width − 1` mm (4 mm by default) from the bed edge, that the brim prints on the first layer only, with filament 1, and never in the prime tower's spot, that Bambu Studio reports no G-code path conflict, that no bridge spans more than 6 mm unsupported, and that every separator layer printed on a plate (and every plate layer printed on a separator) lies on a closed surface: no stretch of extrusion longer than 1 mm without the layer below under it.
 
 ## Stacked printing
 
@@ -32,26 +32,27 @@ Upstream prints a stack as a single body with air gaps between the plates, so it
 How the stack is built:
 
 - **Separators** are computed from the meshes themselves: every down-facing plate surface above the bed gets PETG directly beneath it, at zero Z gap. PLA and PETG do not bond, so the plates come apart cleanly.
+- **Away from the bed edge, with a brim.** Two prints on a P2S lifted at the bed plate's corners when the pieces ran to within 2 mm of the bed edge. Every stack now keeps `bed_margin` (10 mm) from each bed edge, so on a 256 mm bed the largest piece is 5 cells plus padding (236 mm at most, 210 mm of cells). Each stack's first layer gets an outer-only brim of `brim_width` (5 mm, `brim_object_gap` 0).
 - **Build plate use** is driven by the `max` segment strategy:
   - the fewest build plates come first;
   - after that, the biggest pieces that fit the bed;
-  - several stacks are packed onto one build plate, rotated if that helps;
+  - several stacks are packed onto one build plate, rotated if that helps. They keep 11 mm (2 × `brim_width` + 1) between each other, so their brims stay apart. Where that would cost a build plate, they keep `stack_spacing` (5 mm) instead and the brims merge into one band; check B1 warns about it (the Kallax drawer, for example);
   - tall, thin stacks are split, controlled by `max_stack_aspect`.
-- **One prime tower per build plate.** It sits inside an empty Gridfinity cell column when there is one.
+- **One prime tower per build plate.** It stands beside the stacks when the bed has room (`prefer_tower_outside`): at least 8 mm from every stack, past its brim, and at least `bed_margin` from the bed edge. Otherwise it sits inside an empty Gridfinity cell column. An explicit `tower_cell` always uses the cell.
 - **Bambu wiki PLA/PETG settings** are written into the 3MF: PLA at 230 °C, PETG at 250 °C, bed at 60 °C, flush volumes of 230/700 mm³, and no flushing into objects.
 - **Automated checks** run in `stack_checks.py`:
   - plates and separators do not overlap;
   - every plate is covered and every separator is supported;
   - all heights sit on the layer grid;
   - no layer needs both filaments;
-  - the tower column is free;
-  - everything fits within the bed and height limits.
+  - the tower column is free, and an outside tower keeps clear of the stack brims and `bed_margin` from the bed edge;
+  - everything fits within the bed (minus `bed_margin`) and height limits, brims included.
 
 Design notes: [docs/stacking-design.md](docs/stacking-design.md). Material study: [docs/material-analysis.md](docs/material-analysis.md).
 
 ### Jobs
 
-A job is a JSON file; see `jobs/`. A top-level `"printer"` picks the printer (see [Printers](#printers); default `p2s`). `jobs/dod.json` is a 280×504 mm drawer on a Bambu P2S, 6 sets. It produces one build plate with three stacks, about 575 g and 22 h according to the slicer. A `custom_stack` block stacks an explicit list of pieces, which is useful for finishing a partially printed set. `jobs/adhoc-480x504-rest.json` is an example.
+A job is a JSON file; see `jobs/`. A top-level `"printer"` picks the printer (see [Printers](#printers); default `p2s`). `jobs/dod.json` is a 280×504 mm drawer on a Bambu P2S, 6 sets. It produces one build plate with two stacks of 18 plates (234.5 × 168 and 45.5 × 168 mm, the prime tower beside them): 616.9 g PLA, 73.2 g PETG and 25 h 21 m according to the slicer. With the old 0.25 mm bed margin it was 255.5 + 2 × 24.5 mm pieces, the tower in a cell column, 614.8 g / 72.4 g and 25 h 16 m. A `custom_stack` block stacks an explicit list of pieces, which is useful for finishing a partially printed set. `jobs/adhoc-480x504-rest.json` is an example.
 
 ## Printers
 
@@ -71,19 +72,19 @@ X1 and P1 G-code is shifted by their `extruder_offset` (0, 2 mm). The G-code che
 
 **Prime tower depth.** The tower deepens with print height. Re-measured by slicing 126 × 126 mm stacks of 21, 36 and 45 plates (100, 172 and 215 mm). On A1, A1 mini, A2L, X1 Carbon and H2S the tower body is 25.8, 29.4 and 35.2 mm deep, the same as on P2S, so every printer uses the P2S rule. The H2S tower is shallower below 100 mm (21.3 mm); the rule over-reserves there, which is safe. A1 mini was measured to 172 mm (its height limit is 180 mm).
 
-**Verification** (`uv run python tests/printer_matrix.py`, results in `out/printers/printers.json`). Every printer in the dropdown, standard style, sliced with the Bambu Studio 02.09.02.62 CLI. *small*: a 150 × 150 mm drawer, 1 set; one plate per stack, so no filament swap and no tower. *full*: a (2 × bed width − 8) × (bed depth − 4) mm drawer, 3 sets; bed-sized pieces, stacks, and a prime tower. Every row: engine checks PASS and slice PASS. Slice PASS means T0/T1 on the expected layers, tool changes as planned, the tower inside its reserved spot, every extrusion on the bed and none in a keep-out zone, and the longest unsupported bridge at most 6 mm.
+**Verification** (`uv run python tests/printer_matrix.py`, results in `out/printers/printers.json`). Every printer in the dropdown, standard style, sliced with the Bambu Studio 02.09.02.62 CLI. *small*: a 150 × 150 mm drawer, 1 set; one plate per stack, so no filament swap and no tower. *full*: a (2 × bed width − 8) × (bed depth − 4) mm drawer, 3 sets; the largest pieces the bed takes, stacks, and a prime tower. Every row: engine checks PASS and slice PASS. Slice PASS means T0/T1 on the expected layers, tool changes as planned, the tower inside its reserved spot, every extrusion on the bed and none in a keep-out zone, the brim on the first layer only (filament 1), no G-code path conflict, and the longest unsupported bridge at most 6 mm. *edge gap* is the smallest distance in mm from any printed extrusion (brim included, purge line excluded) to the bed edge, over both jobs. With the 10 mm bed margin the full drawers are split into pieces of at most 5 cells plus padding, and every prime tower now stands beside the stacks. On A1 mini the split padding would need a prop under a mirrored corner piece, whose 0.6 mm channel Bambu bridged lengthwise in PETG, so the planner puts all padding on one side: one 27-plate stack (129 mm, aspect 3.07, a warning).
 
-| printer | bed (mm) | small | full: drawer, plates | height | tool changes | T1 / T0 layers | tower | max bridge |
-|---|---|---|---|---|---|---|---|---|
-| P2S | 256 × 256 × 256 | PASS | PASS 504 × 252, 1 | 28.2 | 10 | 15 / 126 | in cell | 4.7 |
-| P1S | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 4.7 |
-| X1 Carbon | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 4.7 |
-| X1 | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 4.7 |
-| X1E | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 4.7 |
-| A1 | 256 × 256 × 256 | PASS | PASS 504 × 252, 1 | 28.2 | 10 | 15 / 126 | in cell | 4.7 |
-| A1 mini | 180 × 180 × 180 | PASS | PASS 352 × 176, 1 | 28.2 | 10 | 15 / 126 | in cell | 4.7 |
-| A2L | 330 × 320 × 325 | PASS | PASS 652 × 316, 2 | 28.2 | 4 + 10 | 6 / 63, 15 / 126 | in cell | 4.9 |
-| H2S | 340 × 320 × 340 | PASS | PASS 672 × 316, 1 | 28.2 | 10 | 15 / 126 | in cell | 4.8 |
+| printer | bed (mm) | small | full: drawer, plates | height | tool changes | T1 / T0 layers | tower | max bridge | edge gap |
+|---|---|---|---|---|---|---|---|---|---|
+| P2S | 256 × 256 × 256 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | beside | 4.8 | 10.1 |
+| P1S | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | beside | 4.8 | 6.7 |
+| X1 Carbon | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | beside | 4.8 | 6.7 |
+| X1 | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | beside | 4.8 | 6.7 |
+| X1E | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | beside | 4.8 | 6.7 |
+| A1 | 256 × 256 × 256 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | beside | 4.8 | 10.1 |
+| A1 mini | 180 × 180 × 180 | PASS | PASS 352 × 176, 1 | 129 | 52 | 78 / 567 | beside | 4.89 | 9.7 |
+| A2L | 330 × 320 × 325 | PASS | PASS 652 × 316, 2 | 28.2 | 10 + 10 | 15 / 126, 15 / 126 | beside | 4.75 | 5.7 |
+| H2S | 340 × 320 × 340 | PASS | PASS 672 × 316, 1 | 42.6 | 16 | 24 / 189 | beside | 4.75 | 7.7 |
 
 **Edge strips.** The A2L full drawer, 652 × 316, used to fail the bridge gate (10.2 mm). It has 0.5 mm edge padding, and a solid edge strip 2.6–2.9 mm wide leaves a ~1 mm slot that Bambu bridged lengthwise. Plates with such strips now get a solid-infill modifier over them (docs/material-analysis.md section 0, "Edge strips"). `uv run python tests/padding_matrix.py` slices the regression set; `--full` and `--sizes` run wider sweeps.
 
@@ -141,7 +142,7 @@ Not covered: magnets, click latch, puzzle connectors, numbering, screws, openGri
 
 ## Status
 
-Every check is automated and slices cleanly in the Bambu Studio CLI. Nothing has been printed yet. The 2-layer separators and reduced flush volumes in the "aggressive" preset are untested.
+Every check is automated and slices cleanly in the Bambu Studio CLI. Two prints of the adhoc 480 × 504 job on a P2S lifted at the bed plate corners with pieces 2 mm from the bed edge; the 10 mm bed margin and the brim are the response and have not been printed yet. The 2-layer separators and reduced flush volumes in the "aggressive" preset are untested.
 
 ## License
 

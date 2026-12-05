@@ -99,14 +99,18 @@ def test_from_dict_printer_and_overrides():
 
 def test_packer_keeps_stacks_and_tower_out_of_keepouts():
     sp = StackParams.for_printer("x1-carbon")
-    # a stack without a free cell next to the excluded corner: stack and tower must avoid it
-    bins = pack_stacks([(240.0, 100.0, False, 3, 15.0)], sp)
+    # a stack without a free cell next to the excluded corner: stack (incl. its brim) and tower
+    # must avoid it, the tower also keeps bed_margin from the bed edge
+    bins = pack_stacks([(230.0, 100.0, False, 3, 15.0)], sp)
     (i, cx, cy, rot), = bins[0]["items"]
-    w, h = (240.0, 100.0) if rot == 0 else (100.0, 240.0)
+    w, h = (230.0, 100.0) if rot == 0 else (100.0, 230.0)
     box = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
     z = sp.keepouts[0]
-    for r in (box, bins[0]["tower_box"]):
-        assert r[2] <= z[0] or r[0] >= z[2] or r[3] <= z[1] or r[1] >= z[3]
+    for r, c in ((box, sp.stack_keepout_clearance), (bins[0]["tower_box"], sp.keepout_clearance)):
+        assert r[2] + c <= z[0] + 1e-9 or r[0] >= z[2] + c - 1e-9 or r[3] + c <= z[1] + 1e-9 or r[1] >= z[3] + c - 1e-9
+    assert sp.stack_keepout_clearance >= sp.brim_width + 1
+    tb = bins[0]["tower_box"]
+    assert min(tb[0], tb[1], sp.bed_size[0] - tb[2], sp.bed_size[1] - tb[3]) >= sp.bed_margin - 1e-9
 
 
 def test_x1_plan_avoids_excluded_corner():

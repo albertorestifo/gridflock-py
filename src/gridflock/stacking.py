@@ -60,14 +60,17 @@ class StackParams:
     prop_clearance: float = 0.6
     prop_min_width: float = 3.0
     reserve_tower_cell: bool = True
+    prefer_tower_outside: bool = True   # tower beside the stacks when the bed has room for it
     tower_cell: tuple | None = None     # (ix, iy): column/row among the stack's common full cells
     tower_near: str = "rear_left"       # rear_left | rear_right | front_left | front_right | center
     tower_clearance: float = 1.5
     tower_width: float = 26.0           # Bambu prime_tower_width (global for the project)
     tower_depth: float | None = None    # slicer-computed; None = assume square (verify by slicing)
     tower_brim: float = 1.0
-    tower_outside_margin: float = 5.0   # tower outside the stack: min distance to the stack and bed edge
-    stack_spacing: float = 5.0          # min gap between stacks sharing a build plate
+    tower_outside_margin: float = 8.0   # tower outside the stack: min distance to the stack (> brim_width) and the
+                                        # bed edge (bed_margin if larger): tower_gap / tower_edge_margin
+    stack_spacing: float = 5.0          # min gap between stacks sharing a build plate; stack_gap widens it to
+                                        # 2 x brim_width + 1 unless that costs a build plate
     optimize_segments: bool = True      # segment_strategy="max": search the split for fewest build plates
     max_stack_aspect: float = 3.0       # stack height / smallest footprint side; taller stacks are split
                                         # into side-by-side siblings when that costs no build plate (0 = off)
@@ -80,7 +83,10 @@ class StackParams:
     # StackParams.for_printer(id, ...) (or "printer" in from_dict) for another printer
     printer: str = "p2s"
     bed_size: tuple = (256.0, 256.0)
-    bed_margin: float = 0.25
+    # Kept free along every bed edge. Real prints (adhoc 480x504, P2S) with plates 2 mm from the edge
+    # lifted at the corners; the margin also leaves room for the brim (brim_width) on the bed plate.
+    bed_margin: float = 10.0
+    brim_width: float = 5.0             # outer-only brim on each stack's first layer (0 = no brim)
     max_height: float = 256.0
     keepouts: tuple = ()                # bed rects (x0, y0, x1, y1) no stack / prime tower may touch
     keepout_clearance: float = 1.0      # gap kept to a keep-out zone
@@ -124,6 +130,32 @@ class StackParams:
     @property
     def down_threshold(self) -> float:
         return -math.sin(math.radians(self.overhang_angle))
+
+    # Each stack's first layer gets an outer brim of brim_width (job.object_settings_for). Bambu
+    # merges the brims of two objects closer than 2 x brim_width into one solid band (5 mm DoD gap:
+    # 11 brim lines wall to wall), so the gaps below grow with the brim.
+    @property
+    def stack_gap(self) -> float:
+        """Gap kept between the outlines of two stacks on a build plate (brims stay apart)."""
+        return max(self.stack_spacing, 2 * self.brim_width + BRIM_GAP) if self.brim_width > 0 else self.stack_spacing
+
+    @property
+    def stack_keepout_clearance(self) -> float:
+        """Gap kept between a stack outline and a printer keep-out zone (its brim stays out)."""
+        return max(self.keepout_clearance, self.brim_width + BRIM_GAP) if self.brim_width > 0 else self.keepout_clearance
+
+    @property
+    def tower_gap(self) -> float:
+        """Gap between an outside prime tower (incl. its brim) and a stack outline."""
+        return max(self.tower_outside_margin, self.brim_width + BRIM_GAP) if self.brim_width > 0 else self.tower_outside_margin
+
+    @property
+    def tower_edge_margin(self) -> float:
+        """Gap between an outside prime tower (incl. its brim) and the bed edge: bed_margin at least."""
+        return max(self.tower_outside_margin, self.bed_margin)
+
+
+BRIM_GAP = 1.0   # mm kept free between a stack's brim and a neighbouring brim, tower or keep-out zone
 
 
 def _tuple(v):
@@ -326,6 +358,13 @@ def _signed_area(c) -> float:
 def offset(cs: mf.CrossSection, d: float) -> mf.CrossSection:
     if cs.is_empty() or d == 0:
         return cs
+    if d < 0:
+        # drop sub-micron slivers first: manifold's negative offset of 3e-9 mm wide slivers (left by
+        # float32 mesh noise in F - T) returned a 1456 mm2 region instead of nothing (520 x 480
+        # lattice at bed centre 199.8, 76.3: check 5 "separator support" failed on a clean stack)
+        cs = cs.simplify(1e-6)
+        if cs.is_empty():
+            return cs
     return cs.offset(d, mf.JoinType.Round, 2.0, _CIRC)
 
 
@@ -699,7 +738,7 @@ def plan_stacks(params, sp: StackParams | dict | None = None) -> StackPlan:
     line them up: the upper one's padding strip stands past the plate below (outline_violations).
     Then the grid is also tried at alignment 0 and 1 on that axis (all padding on one side: where
     the grid sits within the drawer's margin does not matter), and the plan with the fewest build
-    plates, then aspect violations, then outline violations wins; ties keep the given alignment.
+    plates, then outline violations, then aspect violations wins; ties keep the given alignment.
     """
     p = params if isinstance(params, Params) else Params.from_dict(params)
     sp = sp if isinstance(sp, StackParams) else StackParams.from_dict(sp)
@@ -714,8 +753,11 @@ def plan_stacks(params, sp: StackParams | dict | None = None) -> StackPlan:
         return best
 
     def key(pl):
+        # outline violations before aspect warnings: a violation is propped, and the prop's 0.6 mm
+        # channel beside the plate below got a 90 mm lengthwise PETG bridge (A1 mini 352 x 176,
+        # bed_margin 10: slice FAIL), while an aspect a little over max_stack_aspect only warns
         n_aspect = sum(1 for w in pl.warnings if "max_stack_aspect" in w)
-        return (len(pl.build_plates), n_aspect, outline_violations(pl))
+        return (len(pl.build_plates), outline_violations(pl), n_aspect)
 
     al = tuple(p.alignment)
     lay = plan_layout(p.replace(stacked_print=False))
@@ -1126,19 +1168,34 @@ def pack_stacks(rects, sp: StackParams) -> list:
     """First-fit-decreasing bottom-left packing of stack footprints onto build plates.
 
     rects: [(w, h, has_full_cell, n_plates, height_mm)]. A stack may turn by 90 degrees. Stacks keep
-    stack_spacing between each other and bed_margin to the bed edge. A plate where no stack offers
-    a full cell column also needs free space for the prime tower (tower_outside_margin around it).
-    Returns [{"items": [(rect index, centre x, centre y, rotation)], "tower_box": (x0, y0, x1, y1)|None}].
-    The arrangement is centred on the bed.
+    StackParams.stack_gap between each other (stack_spacing, widened so neighbouring brims stay
+    apart) and bed_margin to the bed edge. When the wider gap costs a build plate, stack_spacing is
+    used instead (fewest build plates first; the brims of close stacks then merge, check B1 warns).
+    A plate where no stack offers a full cell column also needs free space for the prime tower
+    (tower_gap to the stacks, tower_edge_margin to the bed edge).
+    Returns [{"items": [(rect index, centre x, centre y, rotation)], "tower_box": (x0, y0, x1, y1)|None,
+    "gap": stack gap used}]. The arrangement is centred on the bed.
     """
-    W, D = sp.bed_size
-    m, gap = sp.bed_margin, sp.stack_spacing
-    tm = sp.tower_outside_margin
-    zones = [tuple(float(v) for v in z) for z in sp.keepouts]   # printer keep-outs (empty on P2S)
-    zc = sp.keepout_clearance
+    wide = _pack_stacks(rects, sp, sp.stack_gap)
+    if sp.stack_gap > sp.stack_spacing + 1e-9:
+        try:
+            narrow = _pack_stacks(rects, sp, sp.stack_spacing)
+        except ValueError:
+            narrow = None
+        if narrow is not None and len(narrow) < len(wide):
+            return narrow
+    return wide
 
-    def in_zone(r):
-        return any(overlaps(r, z, zc) for z in zones)
+
+def _pack_stacks(rects, sp: StackParams, gap: float) -> list:
+    W, D = sp.bed_size
+    m = sp.bed_margin
+    tm, te = sp.tower_gap, sp.tower_edge_margin
+    zones = [tuple(float(v) for v in z) for z in sp.keepouts]   # printer keep-outs (empty on P2S)
+    zc, zcs = sp.keepout_clearance, sp.stack_keepout_clearance   # tower / stack (+ brim) to a zone
+
+    def in_zone(r, c):
+        return any(overlaps(r, z, c) for z in zones)
 
     def bin_height(boxes):
         return max((rects[b[0]][4] if len(rects[b[0]]) > 4 else 0.0) for b in boxes) if boxes else 0.0
@@ -1160,32 +1217,32 @@ def pack_stacks(rects, sp: StackParams) -> list:
         for z in zones:
             xs = {edge} | {b[0] for b in boxes} | {b[2] + g for b in boxes}
             ys = {edge} | {b[1] for b in boxes} | {b[3] + g for b in boxes}
-            pts |= {(z[2] + zc, y) for y in ys} | {(x, z[3] + zc) for x in xs}
+            pts |= {(z[2] + zcs, y) for y in ys} | {(x, z[3] + zcs) for x in xs}
         for (x, y) in sorted(pts, key=lambda t: (t[1], t[0])):
             r = (x, y, x + w, y + h)
             if r[0] < edge - 1e-9 or r[1] < edge - 1e-9 or r[2] > W - edge + 1e-9 or r[3] > D - edge + 1e-9:
                 continue
-            if all(not overlaps(r, b, g) for b in boxes) and not in_zone(r):
+            if all(not overlaps(r, b, g) for b in boxes) and not in_zone(r, zcs):
                 return r
         return None
 
     def tower_spot(boxes):
         tw, td = _tower_box(sp, bin_height(boxes))
         rs = [b[1:5] for b in boxes]
-        pts = {(tm, tm), (W - tm - tw, tm), (tm, D - tm - td), (W - tm - tw, D - tm - td)}
+        pts = {(te, te), (W - te - tw, te), (te, D - te - td), (W - te - tw, D - te - td)}
         for b in rs:
             pts |= {(b[2] + tm, b[1]), (b[0], b[3] + tm), (b[0] - tm - tw, b[1]), (b[0], b[1] - tm - td),
-                    (b[2] + tm, tm), (tm, b[3] + tm)}
+                    (b[2] + tm, te), (te, b[3] + tm)}
         for z in zones:
-            pts |= {(z[2] + zc, tm), (tm, z[3] + zc), (z[2] + zc, z[1]), (z[0], z[3] + zc),
-                    (z[0] - zc - tw, tm), (tm, z[1] - zc - td)}
+            pts |= {(z[2] + zc, te), (te, z[3] + zc), (z[2] + zc, z[1]), (z[0], z[3] + zc),
+                    (z[0] - zc - tw, te), (te, z[1] - zc - td)}
             for b in rs:
                 pts |= {(z[2] + zc, b[3] + tm), (b[2] + tm, z[3] + zc)}
         for (x, y) in sorted(pts, key=lambda t: (t[1], t[0])):
             r = (x, y, x + tw, y + td)
-            if r[0] < tm - 1e-9 or r[1] < tm - 1e-9 or r[2] > W - tm + 1e-9 or r[3] > D - tm + 1e-9:
+            if r[0] < te - 1e-9 or r[1] < te - 1e-9 or r[2] > W - te + 1e-9 or r[3] > D - te + 1e-9:
                 continue
-            if all(not overlaps(r, b, tm) for b in rs) and not in_zone(r):
+            if all(not overlaps(r, b, tm) for b in rs) and not in_zone(r, zc):
                 return r
         return None
 
@@ -1220,32 +1277,37 @@ def pack_stacks(rects, sp: StackParams) -> list:
     for b in bins:
         boxes = b["boxes"]
         host = has_host(boxes)
-        tb = None if host else tower_spot(boxes)
+        # prefer_tower_outside: keep a spot beside the stacks free when the bed has one (centring
+        # the stacks alone could leave too little room on every side); a host cell is the fallback
+        tb = tower_spot(boxes) if (not host or (sp.prefer_tower_outside and sp.tower_cell is None)) else None
         allb = [x[1:5] for x in boxes] + ([tb] if tb else [])
         x0 = min(r[0] for r in allb); y0 = min(r[1] for r in allb)
         x1 = max(r[2] for r in allb); y1 = max(r[3] for r in allb)
         dx, dy = W / 2 - (x0 + x1) / 2, D / 2 - (y0 + y1) / 2
-        if zones:
-            dx, dy = _clear_shift(boxes, tb, dx, dy, W, D, m, tm, zones, zc, overlaps)
-        items = [(x[0], (x[1] + x[3]) / 2 + dx, (x[2] + x[4]) / 2 + dy, x[5]) for x in boxes]
-        out.append({"items": items, "tower_box": None if tb is None else (tb[0] + dx, tb[1] + dy, tb[2] + dx, tb[3] + dy)})
+        if zones or tb is not None:
+            dx, dy = _clear_shift(boxes, tb, dx, dy, W, D, m, te, zones, zcs, zc, overlaps)
+        # float noise off the centres (a fractional _clear_shift left 199.80000000074506); a coarser
+        # grid moved stacks by 0.005 mm, below stack_spacing (275.5 x 307.5: B1 gap 4.995)
+        items = [(x[0], round((x[1] + x[3]) / 2 + dx, 6), round((x[2] + x[4]) / 2 + dy, 6), x[5]) for x in boxes]
+        out.append({"items": items, "tower_box": None if tb is None else (tb[0] + dx, tb[1] + dy, tb[2] + dx, tb[3] + dy),
+                    "gap": gap})
     return out
 
 
-def _clear_shift(boxes, tb, dx, dy, W, D, m, tm, zones, zc, overlaps):
+def _clear_shift(boxes, tb, dx, dy, W, D, m, te, zones, zcs, zc, overlaps):
     """The shift of a packed arrangement closest to (dx, dy) (centred on the bed) that keeps every
-    stack and the tower in the bed and out of the keep-out zones. (0, 0), the packer's own
-    placement, is always valid."""
+    stack (bed_margin m, zone clearance zcs) and the tower (edge margin te, zone clearance zc) in the
+    bed and out of the keep-out zones. (0, 0), the packer's own placement, is always valid."""
     def ok(sx, sy):
         for b in boxes:
             r = (b[1] + sx, b[2] + sy, b[3] + sx, b[4] + sy)
             if r[0] < m - 1e-9 or r[1] < m - 1e-9 or r[2] > W - m + 1e-9 or r[3] > D - m + 1e-9:
                 return False
-            if any(overlaps(r, z, zc) for z in zones):
+            if any(overlaps(r, z, zcs) for z in zones):
                 return False
         if tb is not None:
             r = (tb[0] + sx, tb[1] + sy, tb[2] + sx, tb[3] + sy)
-            if r[0] < tm - 1e-9 or r[1] < tm - 1e-9 or r[2] > W - tm + 1e-9 or r[3] > D - tm + 1e-9:
+            if r[0] < te - 1e-9 or r[1] < te - 1e-9 or r[2] > W - te + 1e-9 or r[3] > D - te + 1e-9:
                 return False
             if any(overlaps(r, z, zc) for z in zones):
                 return False
@@ -1655,6 +1717,52 @@ def _choose_tower(sts, sp, warnings, height=0.0):
     target = (nx * sp.bed_size[0], ny * sp.bed_size[1])
     occupied = union2d([pr for s_ in sts for pr in s_["projs"]])
 
+    def _outside():
+        fx, fy = w + 2 * sp.tower_brim, dpt + 2 * sp.tower_brim
+        m, e = sp.tower_gap, sp.tower_edge_margin   # to the stacks (past their brim) / to the bed edge
+        # candidate spots tested against every stack's bounding box grown by the margin (fast), the
+        # winner against the exact projections
+        boxes = []
+        for s_ in sts:
+            b = union2d(s_["projs"]).bounds()
+            boxes.append((b[0] - m, b[1] - m, b[2] + m, b[3] + m))
+        blocked = offset(occupied, m)
+        zc = sp.keepout_clearance
+        for z in sp.keepouts:   # printer keep-out zones (none on P2S)
+            zr = (z[0] - zc, z[1] - zc, z[2] + zc, z[3] + zc)
+            boxes.append(zr)
+            blocked = blocked + mf.CrossSection.square((zr[2] - zr[0], zr[3] - zr[1])).translate((zr[0], zr[1]))
+        xs = np.arange(e, sp.bed_size[0] - e - fx + 1e-9, 1.0)
+        ys = np.arange(e, sp.bed_size[1] - e - fy + 1e-9, 1.0)
+        cand = []
+        for x in xs:
+            for y in ys:
+                if any(not (x + fx <= b[0] or b[2] <= x or y + fy <= b[1] or b[3] <= y) for b in boxes):
+                    continue
+                cx, cy = float(x + fx / 2), float(y + fy / 2)
+                cand.append(((cx - target[0]) ** 2 + (cy - target[1]) ** 2, (cx, cy), (x, y)))
+        best = None
+        for dist, c, (x, y) in sorted(cand):
+            r = mf.CrossSection.square((fx, fy)).translate((x, y))
+            if area(r ^ blocked) < 1e-9:
+                best = (dist, c)
+                break
+        if best is None:
+            return None
+        cx, cy = best[1]
+        keep = mf.CrossSection.square((fx + 2 * sp.tower_clearance, fy + 2 * sp.tower_clearance)).translate(
+            (cx - fx / 2 - sp.tower_clearance, cy - fy / 2 - sp.tower_clearance))
+        return (Tower(inside=False, centre=(cx, cy), corner=(cx - w / 2, cy - dpt / 2), width=w, depth=dpt,
+                      brim=sp.tower_brim, keepout=keep, keepout_square=max(fx, fy) + 2 * sp.tower_clearance,
+                      max_tower_size=float("inf")), None)
+
+    # prefer_tower_outside: beside the stacks when the bed has room (no cell column is blocked and
+    # the tower stands on the bed, not on a plate), else in a free cell column; an explicit
+    # tower_cell always takes the cell
+    if sp.prefer_tower_outside and sp.tower_cell is None:
+        r = _outside()
+        if r is not None:
+            return r
     if sp.reserve_tower_cell:
         cands = []   # (centre, free side, stack index, cell index)
         for k, s_ in enumerate(sts):
@@ -1698,44 +1806,11 @@ def _choose_tower(sts, sp, warnings, height=0.0):
             warnings.append("no stack on this build plate has a full cell free on every level: "
                         "prime tower placed beside the stacks")
 
-    fx, fy = w + 2 * sp.tower_brim, dpt + 2 * sp.tower_brim
-    m = sp.tower_outside_margin
-    # candidate spots tested against every stack's bounding box grown by the margin (fast), the
-    # winner against the exact projections
-    boxes = []
-    for s_ in sts:
-        b = union2d(s_["projs"]).bounds()
-        boxes.append((b[0] - m, b[1] - m, b[2] + m, b[3] + m))
-    blocked = offset(occupied, m)
-    zc = sp.keepout_clearance
-    for z in sp.keepouts:   # printer keep-out zones (none on P2S)
-        zr = (z[0] - zc, z[1] - zc, z[2] + zc, z[3] + zc)
-        boxes.append(zr)
-        blocked = blocked + mf.CrossSection.square((zr[2] - zr[0], zr[3] - zr[1])).translate((zr[0], zr[1]))
-    xs = np.arange(m, sp.bed_size[0] - m - fx + 1e-9, 1.0)
-    ys = np.arange(m, sp.bed_size[1] - m - fy + 1e-9, 1.0)
-    cand = []
-    for x in xs:
-        for y in ys:
-            if any(not (x + fx <= b[0] or b[2] <= x or y + fy <= b[1] or b[3] <= y) for b in boxes):
-                continue
-            cx, cy = float(x + fx / 2), float(y + fy / 2)
-            cand.append(((cx - target[0]) ** 2 + (cy - target[1]) ** 2, (cx, cy), (x, y)))
-    best = None
-    for dist, c, (x, y) in sorted(cand):
-        r = mf.CrossSection.square((fx, fy)).translate((x, y))
-        if area(r ^ blocked) < 1e-9:
-            best = (dist, c)
-            break
-    if best is None:
+    r = _outside()
+    if r is None:
         warnings.append("no free bed space for the prime tower")
         return None, None
-    cx, cy = best[1]
-    keep = mf.CrossSection.square((fx + 2 * sp.tower_clearance, fy + 2 * sp.tower_clearance)).translate(
-        (cx - fx / 2 - sp.tower_clearance, cy - fy / 2 - sp.tower_clearance))
-    return (Tower(inside=False, centre=(cx, cy), corner=(cx - w / 2, cy - dpt / 2), width=w, depth=dpt,
-                  brim=sp.tower_brim, keepout=keep, keepout_square=max(fx, fy) + 2 * sp.tower_clearance,
-                  max_tower_size=float("inf")), None)
+    return r
 
 
 # ============================================================================ estimates

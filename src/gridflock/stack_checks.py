@@ -79,6 +79,14 @@ def _bbox(m):
     return m.bounding_box()
 
 
+def _closing_sq(cs, r):
+    """Morphological closing with square (miter) joins: fills gaps up to 2 r flush to the edges
+    beside them, also at the open end of a gap."""
+    if cs.is_empty():
+        return cs
+    return cs.offset(r, mf.JoinType.Miter, 2.0).simplify(1e-6).offset(-r, mf.JoinType.Miter, 2.0)
+
+
 def _sep_footprint(lv) -> mf.CrossSection:
     """Separator footprint re-derived from its mesh (slice at mid-height)."""
     if lv.separator is None:
@@ -187,7 +195,9 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
         # filled: spans over the lower plate's cell openings are bridges (checked by the erosion)
         # (+ gaps up to 1 mm, i.e. the prop_clearance channel between a prop and the plate beside it
         # including where it opens at a rounded plate corner: bridged from both sides)
-        Tout = offset(fill_holes(closing(T, max(0.5, sp.prop_clearance / 2 + 0.05))), tol)
+        # square joins: a round closing left the channel's open end (where it leaves the plate
+        # edge) unfilled, 0.03 mm2 of a 0.6 mm channel at a plate corner (A1 mini 352 x 176)
+        Tout = offset(fill_holes(_closing_sq(T, max(0.5, sp.prop_clearance / 2 + 0.05))), tol)
         out_plate = max(out_plate, area(Dm[i] - Tout))
         if F.is_empty():
             continue
@@ -323,11 +333,13 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
             rep.add(10, "tower cell is a free cell column on every level", PASS if not per_level else FAIL,
                     tower_centre=[round(v, 3) for v in t.centre], cell_index=t.cell_index, bad_levels=per_level)
         else:
-            in_bed = (t.corner[0] - t.brim >= 0 and t.corner[1] - t.brim >= 0
-                      and t.corner[0] + t.width + t.brim <= sp.bed_size[0]
-                      and t.corner[1] + t.depth + t.brim <= sp.bed_size[1])
-            rep.add(10, "tower beside the stack, within the bed", PASS if in_bed else FAIL,
-                    tower_centre=[round(v, 3) for v in t.centre])
+            e = sp.tower_edge_margin
+            in_bed = _tower_edge_gap(t, sp) >= e - Z_TOL
+            rep.add(10, "tower beside the stack, ≥ tower_edge_margin from the bed edge", PASS if in_bed else FAIL,
+                    tower_centre=[round(v, 3) for v in t.centre], edge_gap=_tower_edge_gap(t, sp), tower_edge_margin=e)
+            brim_hit = area(tower_rect ^ _brim_zone(plates[0], sp))
+            rep.add(10, "tower incl. brim clear of the stack's brim (+ 1 mm)", PASS if brim_hit < 1e-6 else FAIL,
+                    overlap_mm2=brim_hit, brim_width=sp.brim_width)
 
     # ---- 11. manifolds valid, plates unchanged
     invalid = [i for i, m in enumerate(every) if m.status() != mf.Error.NoError or m.volume() <= 0]
@@ -411,12 +423,18 @@ def check_build_plate(bpl, plan: StackPlan) -> dict:
         for j in range(i + 1, len(stacks)):
             a = stacks[i].part("plates")
             b = stacks[j].part("plates")
-            worst = min(worst, a.min_gap(b, sp.stack_spacing + 1.0))
+            worst = min(worst, a.min_gap(b, max(sp.stack_spacing, sp.stack_gap) + 1.0))
             if area(projs[i] ^ projs[j]) > 0:
                 worst = 0.0
     rep.add("B1", "stacks on the build plate keep stack_spacing between each other",
             PASS if (worst == math.inf or worst >= sp.stack_spacing - 1e-3) else FAIL,
             min_gap=worst, stack_spacing=sp.stack_spacing, n_stacks=len(stacks))
+    if sp.brim_width > 0 and len(stacks) > 1:
+        # the packer widens the gap to stack_gap unless that costs a build plate: then the brims of
+        # the closest stacks merge into one band (printable, a warning)
+        rep.add("B1", "stack brims apart: stacks keep stack_gap (2 x brim_width + 1 mm)",
+                PASS if (worst == math.inf or worst >= sp.stack_gap - 1e-3) else WARN,
+                min_gap=worst, stack_gap=sp.stack_gap, brim_width=sp.brim_width)
     # footprint
     bbs = np.array([_bbox(m) for st in stacks for m in (st.part("plates"), st.part("separator"), st.part("props"))
                     if m is not None])
@@ -425,19 +443,25 @@ def check_build_plate(bpl, plan: StackPlan) -> dict:
               and hi[0] <= sp.bed_size[0] - sp.bed_margin + Z_TOL and hi[1] <= sp.bed_size[1] - sp.bed_margin + Z_TOL)
     rep.add("B2", "all stacks within bed minus bed_margin", PASS if inside else FAIL,
             bbox=[round(float(v), 4) for v in (lo[0], lo[1], hi[0], hi[1])])
+    if sp.brim_width > 0:
+        bw = sp.brim_width
+        on_bed = (lo[0] - bw >= -Z_TOL and lo[1] - bw >= -Z_TOL
+                  and hi[0] + bw <= sp.bed_size[0] + Z_TOL and hi[1] + bw <= sp.bed_size[1] + Z_TOL)
+        rep.add("B2", "stack brims on the bed", PASS if on_bed else FAIL, brim_width=bw,
+                edge_gap=float(min(lo[0], lo[1], sp.bed_size[0] - hi[0], sp.bed_size[1] - hi[1]) - bw))
     rep.add("B3", "build plate height ≤ max_height", PASS if hi[2] <= sp.max_height + Z_TOL else FAIL,
             height=float(hi[2]))
     # printer keep-out zones (bed_exclude_area, strips a nozzle cannot reach): no part, no tower
     zones = [tuple(float(v) for v in z) for z in sp.keepouts]
     if zones:
         zcs = union2d([mf.CrossSection.square((z[2] - z[0], z[3] - z[1])).translate((z[0], z[1])) for z in zones])
-        hit_parts = area(union2d(projs) ^ zcs)
+        hit_parts = area(union2d(projs + [_brim_zone(st.levels[0].plate.manifold, sp, gap=0.0) for st in stacks]) ^ zcs)
         hit_tower = 0.0
         if bpl.tower is not None:
             t = bpl.tower
             hit_tower = area(mf.CrossSection.square((t.width + 2 * t.brim, t.depth + 2 * t.brim)).translate(
                 (t.corner[0] - t.brim, t.corner[1] - t.brim)) ^ zcs)
-        rep.add("B7", "nothing in the printer's keep-out zones (stacks and prime tower incl. brim)",
+        rep.add("B7", "nothing in the printer's keep-out zones (stacks incl. their brim, prime tower incl. brim)",
                 PASS if hit_parts < 1e-6 and hit_tower < 1e-6 else FAIL, zones=[list(z) for z in zones],
                 parts_overlap_mm2=hit_parts, tower_overlap_mm2=hit_tower)
     # one tower, clear of every stack
@@ -450,10 +474,16 @@ def check_build_plate(bpl, plan: StackPlan) -> dict:
             (t.corner[0] - t.brim, t.corner[1] - t.brim))
         hit = area(offset(tower_rect, sp.tower_clearance) ^ allp)
         hit_k = area(t.keepout ^ allp)
-        in_bed = (t.corner[0] - t.brim >= 0 and t.corner[1] - t.brim >= 0
-                  and t.corner[0] + t.width + t.brim <= sp.bed_size[0] and t.corner[1] + t.depth + t.brim <= sp.bed_size[1])
-        rep.add("B4", "one prime tower, clear of every stack (incl. brim + clearance), within the bed",
-                PASS if (hit < 1e-6 and hit_k < 1e-6 and in_bed) else FAIL, overlap_mm2=hit, keepout_overlap_mm2=hit_k,
+        edge = _tower_edge_gap(t, sp)
+        # a tower in a cell column stands inside a plate (outer-only brims never reach it); beside
+        # the stacks it keeps tower_edge_margin to the bed edge and stays off every stack's brim
+        in_bed = edge >= (0.0 if t.inside else sp.tower_edge_margin) - Z_TOL
+        brim_hit = 0.0 if t.inside else area(tower_rect ^ union2d([_brim_zone(st.levels[0].plate.manifold, sp)
+                                                                   for st in stacks]))
+        rep.add("B4", "one prime tower, clear of every stack and stack brim (incl. its brim + clearance), "
+                "≥ tower_edge_margin from the bed edge when beside the stacks",
+                PASS if (hit < 1e-6 and hit_k < 1e-6 and in_bed and brim_hit < 1e-6) else FAIL, overlap_mm2=hit,
+                keepout_overlap_mm2=hit_k, brim_overlap_mm2=brim_hit, edge_gap=edge,
                 inside_cell=t.inside, host=t.host, corner=[round(v, 3) for v in t.corner])
     # interfaces aligned: no layer needs both filaments; swaps from the union of layers
     need = layer_tools(stacks)
@@ -473,6 +503,22 @@ def check_build_plate(bpl, plan: StackPlan) -> dict:
             PASS if (swaps == 2 * (nmax - 1) and swaps == bpl.swaps) else FAIL,
             swaps=swaps, expected=2 * (nmax - 1), planned=bpl.swaps)
     return {"index": bpl.index, "status": rep.status, "stacks": [st.name for st in stacks], "checks": rep.items}
+
+
+def _tower_edge_gap(t, sp) -> float:
+    """Smallest distance (mm) from the tower incl. its brim to a bed edge."""
+    x0, y0 = t.corner[0] - t.brim, t.corner[1] - t.brim
+    x1, y1 = t.corner[0] + t.width + t.brim, t.corner[1] + t.depth + t.brim
+    return float(min(x0, y0, sp.bed_size[0] - x1, sp.bed_size[1] - y1))
+
+
+def _brim_zone(bed_plate, sp, gap: float = 1.0) -> mf.CrossSection:
+    """Bed area of a stack's first layer grown by its brim (brim_width) + ``gap``: an outer-only
+    brim fills the outline's outside, so the zone is the hole-free outline grown."""
+    proj = fill_holes(bed_plate.slice(1e-3)) if bed_plate is not None else None
+    if proj is None or area(proj) <= 0:
+        return mf.CrossSection()
+    return offset(proj, sp.brim_width + gap) if sp.brim_width > 0 else proj
 
 
 def check_plan(plan: StackPlan, full: bool = False) -> dict:

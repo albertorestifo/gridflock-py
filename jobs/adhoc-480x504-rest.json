@@ -2,20 +2,56 @@
   "name": "adhoc-480x504-rest",
   "out_dir": "out",
   "params": {
-    "plate_size": [480, 504],
-    "bed_size": [256, 256],
+    "plate_size": [
+      480,
+      504
+    ],
+    "bed_size": [
+      256,
+      256
+    ],
     "connector_intersection_puzzle": false,
     "numbering": false,
-    "remove_bottom_lip": true
+    "remove_bottom_lip": true,
+    "segment_strategy": "max",
+    "segment_bed_margin": 20,
+    "segment_plan_x": [
+      4,
+      3,
+      4
+    ],
+    "segment_plan_y": [
+      4,
+      4,
+      4
+    ]
   },
   "stack": {},
   "custom_stack": {
+    "note": "What is left of 6 drawers of 480x504 after the first drawer's four 177x252 padded pieces. Re-split to 177 mm max (10 mm bed margin + brim, after the 252 mm prints lifted at the corners): columns 177 | 126 | 177, rows 168 | 168 | 168. The printed drawer's middle column uses the same rows.",
     "pieces": [
-      {"segi": [0, 0], "count": 20, "connector": [false, true, false, false],
-       "note": "universal padded 177x252: (0,0) with the NW corner rounded too (= (0,0) ∩ its y-mirror); turned 180° it fits the east column"},
-      {"segi": [1, 1], "count": 6, "note": "126x252"},
-      {"segi": [1, 2], "count": 6, "note": "126x168"},
-      {"segi": [1, 0], "count": 6, "note": "126x84"}
+      {
+        "segi": [
+          0,
+          0
+        ],
+        "count": 30,
+        "connector": [
+          false,
+          true,
+          false,
+          false
+        ],
+        "note": "universal padded 177x168, both padding-side corners rounded; turned 180° it fits the east column"
+      },
+      {
+        "segi": [
+          1,
+          1
+        ],
+        "count": 18,
+        "note": "126x168"
+      }
     ]
   }
 }
