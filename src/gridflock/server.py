@@ -544,6 +544,9 @@ def create_app():
             return Response(data, media_type=ctype, headers={"Content-Disposition": f'attachment; filename="{name}"'})
         return await handle(request, fn)
 
+    from . import bin_api
+    bin_api.register(app, handle)
+
     @app.get("/api/timings")
     def timings():
         return {k[:10]: e.timings for k, e in _CACHE.items()}

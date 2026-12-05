@@ -2,6 +2,7 @@ import { ApiError, getSchema, postPlan, postMesh, postExport } from './api.js';
 import { createParamPanel, sanitizeConfig, fmtNum } from './params.js';
 import { createViewer, parseGlb, COLORS, hex } from './viewer.js';
 import { renderSummary, dims, mm, DEFAULT_HEIGHT_LIMIT } from './summary.js';
+import { createBinsSection, getBinSchema } from './bins.js';
 
 const $ = (id) => document.getElementById(id);
 const DEBOUNCE_MS = 350;
@@ -21,7 +22,10 @@ const state = {
   section: 0,
   planValid: false,
   exportState: { disabled: true, busy: null, error: null },
+  tool: 'grid', // section of the page: 'grid' (base grid) | 'bins'
 };
+let bins = null;
+const SUBTITLES = { grid: 'Gridfinity baseplates sized to your drawer', bins: 'Lightweight Gridfinity bins, split to fit your printer' };
 
 let panel = null;
 let viewer = null;
@@ -57,16 +61,23 @@ const colorOfSize = (size) => hex(colorOfSizeNum(size));
 // ---------------------------------------------------------------- URL hash: config + view
 function readHash() {
   const q = new URLSearchParams(location.hash.slice(1));
+  state.tool = q.get('s') === 'bins' && bins ? 'bins' : 'grid';
+  if (bins) bins.readHash(q);
   const raw = {};
   for (const [name, key] of Object.entries(HASH_KEYS)) if (q.has(key)) raw[name] = q.get(key);
   state.config = sanitizeConfig(state.schema, raw);
-  if (q.get('view') === 'plate') state.view = { mode: 'plate', plate: Math.max(0, parseInt(q.get('plate'), 10) || 0) };
+  if (q.get('view') === 'plate' && state.tool === 'grid') state.view = { mode: 'plate', plate: Math.max(0, parseInt(q.get('plate'), 10) || 0) };
   const num = (k) => (q.has(k) ? Math.min(1, Math.max(0, parseFloat(q.get(k)) || 0)) : 0);
   state.explode = num('explode');
   state.section = num('section');
 }
 function writeHash() {
   const q = new URLSearchParams();
+  if (state.tool === 'bins') {
+    bins.writeHash(q);
+    history.replaceState(null, '', `#${q}`);
+    return;
+  }
   for (const [name, key] of Object.entries(HASH_KEYS)) {
     const v = state.config[name];
     q.set(key, typeof v === 'number' ? fmtNum(v) : v);
@@ -83,12 +94,14 @@ function writeHash() {
 // ---------------------------------------------------------------- regeneration
 function scheduleRegenerate() {
   clearTimeout(debounceTimer);
+  if (state.tool !== 'grid') return;
   setBusy(true);
   debounceTimer = setTimeout(() => regenerate({ plan: true }), DEBOUNCE_MS);
 }
 
 async function regenerate({ plan: needPlan, viewSwitch = false }) {
   clearTimeout(debounceTimer);
+  if (state.tool !== 'grid') return;
   // state.config only ever holds valid values, so a view switch may proceed while a
   // field is half-typed; it then shows the last valid drawer.
   if (panel.hasLocalErrors() && !viewSwitch) { setBusy(false); return; }
@@ -169,6 +182,7 @@ function showModel(scene, view) {
 
 // ---------------------------------------------------------------- plan-driven UI
 function renderPlanUi() {
+  if (state.tool !== 'grid') return;
   renderSummary($('summary'), state.plan, {
     colorOfSize,
     active: state.view,
@@ -266,10 +280,14 @@ function bindViewportControls() {
 
 function onHover(info, event) {
   const tip = $('tip');
-  if (!info || !state.plan) { tip.hidden = true; return; }
+  if (!info || (state.tool === 'grid' && !state.plan)) { tip.hidden = true; return; }
   let title;
   let detail;
-  if (state.view.mode === 'layout') {
+  if (state.tool === 'bins') {
+    const t = bins.hover(info);
+    if (!t) { tip.hidden = true; return; }
+    ({ title, detail } = t);
+  } else if (state.view.mode === 'layout') {
     const seg = state.plan.segments.find((s) => s.id === info.segment);
     title = seg ? `${dims(seg.size)} mm` : 'Piece';
     detail = seg ? `${seg.cells[0]} × ${seg.cells[1]} grid cells · printed on build plate ${seg.build_plate + 1}` : '';
@@ -335,19 +353,46 @@ async function runExport(format) {
   }
 }
 
+// ---------------------------------------------------------------- section switch: base grid | bins
+function showSection(section, { initial = false } = {}) {
+  const prev = state.tool;
+  state.tool = section;
+  for (const b of document.querySelectorAll('.section-switch [role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.section === section));
+  $('paramForm').hidden = section !== 'grid';
+  $('brandSub').textContent = SUBTITLES[section];
+  $('tip').hidden = true;
+  showMessage('');
+  setStale(false);
+  if (section === 'bins') {
+    if (!initial && prev === 'grid') bins.setPrinter(state.config.printer);
+    bins.activate();
+  } else {
+    bins.deactivate();
+    if (!initial && prev === 'bins' && bins.printer !== state.config.printer) {
+      state.config.printer = bins.printer;
+      panel.setConfig(state.config);
+      planDirty = true;
+    }
+    pendingFit = true;
+    renderTabs();
+    if (state.plan) renderPlanUi(); else renderSummary($('summary'), null, {});
+    regenerate({ plan: planDirty || !state.plan, viewSwitch: true });
+  }
+  writeHash();
+}
+
 // ---------------------------------------------------------------- boot
 async function boot() {
   renderSummary($('summary'), null, {});
   setBusy(true);
+  let binSchema = null;
   try {
-    state.schema = await getSchema();
+    [state.schema, binSchema] = await Promise.all([getSchema(), getBinSchema()]);
   } catch (err) {
     setBusy(false);
     showMessage(err.message);
     return;
   }
-  readHash();
-
   viewer = createViewer({ canvas: $('canvas'), container: viewportEl, labelsEl: $('labels'), onHover });
   viewer.setExplode(state.explode);
   viewer.setSection(state.section, 'y');
@@ -363,12 +408,27 @@ async function boot() {
       if (viewer.hasModel()) setStale(true);
     },
   });
+  bins = createBinsSection({
+    schema: binSchema,
+    printerField: state.schema.fields.find((f) => f.name === 'printer'),
+    viewer,
+    viewportEl,
+    setBusy,
+    setStale,
+    showMessage,
+    onHash: writeHash,
+  });
+  readHash();
+  viewer.setExplode(state.explode);
+  viewer.setSection(state.section, 'y');
   panel.setConfig(state.config);
-  renderTabs();
   bindViewportControls();
-  writeHash();
-  window.gridstack = { state, viewer };
-  regenerate({ plan: true });
+  for (const b of document.querySelectorAll('.section-switch [role="tab"]')) {
+    b.addEventListener('click', () => { if (b.dataset.section !== state.tool) showSection(b.dataset.section); });
+  }
+  window.gridstack = { state, viewer, bins };
+  if (state.tool === 'bins') showSection('bins', { initial: true });
+  else { renderTabs(); writeHash(); regenerate({ plan: true }); }
 }
 
 boot();

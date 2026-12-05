@@ -96,6 +96,19 @@ X1 and P1 G-code is shifted by their `extruder_offset` (0, 2 mm). The G-code che
 
 `printers.VERIFIED` is the dropdown list. The web page offers it, intersected with what the installed profiles provide.
 
+## Bins
+
+The web page has a second section, **Bins** (`src/gridflock/bins.py`, API in `bin_api.py`). It makes lightweight Gridfinity bins:
+
+- **Flat floor, hollow feet.** The 1 mm floor sits at z 5.75. Each foot under it is a 1 mm shell that follows the Gridfinity profile. The shell is open on the bed side and has a rib cross, so the slicer bridges each quadrant (longest bridge line 26 mm) instead of the whole foot. Sliced on a P2S with label and scoop, the result is 8.4 g against 9.7 g for solid feet (1×1×3) and 26.0 g against 31.7 g (2×2×4).
+- **Options.**
+  - Height is set in 7 mm units, or with **Fit my drawer**: U = floor((clear height − 1.5) / 7). Bins stand on the drawer floor, because the plates have no floor under the pockets.
+  - Label shelf for 12 mm label-maker tape: horizontal, along the back, readable from above, with a 45° underside.
+  - Scoop: a 12 mm front fillet, smaller on short bins.
+  - Stacking lip: optional, off by default.
+- **Split bins.** A bin too big for the bed is cut on grid lines into the fewest, most even pieces (7 cells on a 256 mm bed → 4 + 3). Every piece is a complete bin; the label shelf goes on the back row and the scoop on the front row. Printed snap clips go over the two touching walls at each seam, so the pieces lift out as one bin. There is no glue and no post-processing.
+- **Export.** One-filament (PLA) Bambu 3MF for the selected printer, with every piece and clip packed onto as few build plates as possible, or STLs.
+
 ## Lightweight styles
 
 | option | effect |

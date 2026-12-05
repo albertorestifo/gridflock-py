@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GridStack: Gridfinity baseplates sized to your drawer</title>
+<title>GridStack: Gridfinity baseplates and bins</title>
 <meta name="description" content="GridStack makes Gridfinity baseplates that fill your drawer exactly, split to fit your Bambu Lab printer and stacked so a whole drawer prints in one go. Based on GridFlock by yawkat.">
 <meta name="application-name" content="GridStack">
 <meta property="og:title" content="GridStack">
@@ -28,7 +28,7 @@
         <path d="M3 13.5l7 3.5 7-3.5 M3 10l7 3.5 7-3.5 M10 3l7 3.5-7 3.5-7-3.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
       </svg>
       <span class="brand-name">GridStack</span>
-      <span class="brand-sub">Gridfinity baseplates sized to your drawer</span>
+      <span class="brand-sub" id="brandSub">Gridfinity baseplates sized to your drawer</span>
     </div>
     <p class="credit" id="credit">
       Based on <a href="https://github.com/yawkat/GridFlock" target="_blank" rel="noopener">GridFlock</a> by yawkat
@@ -37,7 +37,11 @@
     </p>
   </header>
 
-  <aside class="params" aria-label="Your drawer">
+  <aside class="params" aria-label="Design">
+    <div class="section-switch" role="tablist" aria-label="What to make">
+      <button type="button" role="tab" id="secGrid" data-section="grid" aria-selected="true" aria-controls="paramForm">Base grid</button>
+      <button type="button" role="tab" id="secBins" data-section="bins" aria-selected="false" aria-controls="binForm">Bins</button>
+    </div>
     <form class="param-form" id="paramForm" autocomplete="off" novalidate>
       <p class="intro">
         Enter the inside size of your drawer. GridStack splits the baseplate into pieces that fit
@@ -106,6 +110,118 @@
         </dl>
         <p class="help">Thin PETG sheets are printed between the PLA plates so the stack pulls apart afterwards. In Bambu Studio, filament 1 is the PLA and filament 2 is the PETG.</p>
       </div>
+    </form>
+
+    <form class="param-form" id="binForm" autocomplete="off" novalidate hidden>
+      <p class="intro">
+        Lightweight bins with a flat floor and hollow feet. A bin too big for the printer is printed
+        as smaller bins that snap together with printed clips: nothing to glue.
+      </p>
+
+      <fieldset class="block">
+        <legend>Size</legend>
+        <div class="pair">
+          <div class="field" data-bfield="w">
+            <label for="b-w">Width</label>
+            <div class="stepper">
+              <button type="button" class="step" data-bstep="w" data-d="-1" aria-label="One cell narrower">−</button>
+              <input id="b-w" class="num" type="text" inputmode="numeric" aria-describedby="e-b-w">
+              <button type="button" class="step" data-bstep="w" data-d="1" aria-label="One cell wider">+</button>
+            </div>
+            <p class="field-error" id="e-b-w" role="alert"></p>
+          </div>
+          <div class="field" data-bfield="d">
+            <label for="b-d">Depth</label>
+            <div class="stepper">
+              <button type="button" class="step" data-bstep="d" data-d="-1" aria-label="One cell shallower">−</button>
+              <input id="b-d" class="num" type="text" inputmode="numeric" aria-describedby="e-b-d">
+              <button type="button" class="step" data-bstep="d" data-d="1" aria-label="One cell deeper">+</button>
+            </div>
+            <p class="field-error" id="e-b-d" role="alert"></p>
+          </div>
+        </div>
+        <p class="help" id="b-size-mm">In 42 mm grid cells.</p>
+      </fieldset>
+
+      <fieldset class="block">
+        <legend>Height</legend>
+        <div class="seg" role="radiogroup" aria-label="How to set the height">
+          <label><input type="radio" name="bheight" value="units"><span>In units</span></label>
+          <label><input type="radio" name="bheight" value="drawer"><span>Fit my drawer</span></label>
+        </div>
+        <div class="field" data-bfield="u" id="b-units-row">
+          <div class="stepper">
+            <button type="button" class="step" data-bstep="u" data-d="-1" aria-label="One unit lower">−</button>
+            <input id="b-u" class="num" type="text" inputmode="numeric" aria-label="Height in units" aria-describedby="e-b-u">
+            <button type="button" class="step" data-bstep="u" data-d="1" aria-label="One unit higher">+</button>
+          </div>
+          <p class="field-error" id="e-b-u" role="alert"></p>
+        </div>
+        <div class="field" data-bfield="drawer_height" id="b-drawer-row" hidden>
+          <label for="b-drawer_height">Clear height inside the drawer</label>
+          <div class="input-unit"><input id="b-drawer_height" class="num" type="text" inputmode="decimal" aria-describedby="e-b-drawer_height h-b-drawer"><span class="unit">mm</span></div>
+          <p class="field-error" id="e-b-drawer_height" role="alert"></p>
+          <p class="help" id="h-b-drawer">From the drawer floor to the underside of whatever is above it, not the side wall. The bin is made as tall as fits.</p>
+        </div>
+        <p class="help" id="b-height-mm"></p>
+      </fieldset>
+
+      <fieldset class="block">
+        <legend>Compartments</legend>
+        <div class="pair">
+          <div class="field" data-bfield="cols">
+            <label for="b-cols">Across</label>
+            <div class="stepper">
+              <button type="button" class="step" data-bstep="cols" data-d="-1" aria-label="One compartment fewer across">−</button>
+              <input id="b-cols" class="num" type="text" inputmode="numeric" aria-describedby="e-b-cols">
+              <button type="button" class="step" data-bstep="cols" data-d="1" aria-label="One compartment more across">+</button>
+            </div>
+            <p class="field-error" id="e-b-cols" role="alert"></p>
+          </div>
+          <div class="field" data-bfield="rows">
+            <label for="b-rows">Front to back</label>
+            <div class="stepper">
+              <button type="button" class="step" data-bstep="rows" data-d="-1" aria-label="One compartment fewer front to back">−</button>
+              <input id="b-rows" class="num" type="text" inputmode="numeric" aria-describedby="e-b-rows">
+              <button type="button" class="step" data-bstep="rows" data-d="1" aria-label="One compartment more front to back">+</button>
+            </div>
+            <p class="field-error" id="e-b-rows" role="alert"></p>
+          </div>
+        </div>
+        <p class="help">Thin dividers as tall as the bin. 1 × 1 is one open bin.</p>
+      </fieldset>
+
+      <fieldset class="block">
+        <legend>Options</legend>
+        <div class="toggles">
+          <label class="toggle"><input type="checkbox" id="b-label"><span class="toggle-body"><strong>Label shelf</strong><span>A flat shelf along the back for 12 mm label-maker tape, read from above.</span></span></label>
+          <label class="toggle"><input type="checkbox" id="b-scoop"><span class="toggle-body"><strong>Scoop</strong><span>A curved front floor so small parts slide out.</span></span></label>
+          <label class="toggle"><input type="checkbox" id="b-lip"><span class="toggle-body"><strong>Stacking lip</strong><span>Lets another bin sit on top. Taller and heavier; drawers rarely need it.</span></span></label>
+        </div>
+      </fieldset>
+
+      <fieldset class="block">
+        <legend>How many</legend>
+        <div class="field" data-bfield="count">
+          <div class="stepper">
+            <button type="button" class="step" data-bstep="count" data-d="-1" aria-label="One bin fewer">−</button>
+            <input id="b-count" class="num" type="text" inputmode="numeric" aria-label="Number of bins" aria-describedby="e-b-count">
+            <button type="button" class="step" data-bstep="count" data-d="1" aria-label="One bin more">+</button>
+          </div>
+          <p class="field-error" id="e-b-count" role="alert"></p>
+        </div>
+        <p class="help">Identical bins, arranged on as few build plates as possible.</p>
+      </fieldset>
+
+      <fieldset class="block" data-bfield="printer">
+        <legend><label for="b-printer">Printer</label></legend>
+        <div class="select-wrap">
+          <select id="b-printer" class="select" aria-describedby="e-b-printer"></select>
+        </div>
+        <p class="field-error" id="e-b-printer" role="alert"></p>
+      </fieldset>
+
+      <p class="form-error" id="binFormError" role="alert" hidden></p>
     </form>
   </aside>
 
