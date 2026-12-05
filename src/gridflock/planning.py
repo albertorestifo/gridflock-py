@@ -342,10 +342,19 @@ class SegmentDescriptor:
     global_cell_count: tuple
     position: tuple             # (x, y) normal-layout translation
     stacked: tuple = ()         # StackedPlacement per copy (stacked_print only), in output order
+    # port addition (stacking): extra outline corners to round like a drawer corner, by name
+    # ("SW", "NW", "SE", "NE"); () = upstream (only corners between two non-connector sides)
+    round_corners: tuple = ()
 
     @property
     def key(self):
         """Geometry cache key: everything build_segment() depends on."""
+        k = (self.trace, self.padding, self.connector, self.global_cell_index, self.global_cell_count)
+        return k + (self.round_corners,) if self.round_corners else k
+
+    @property
+    def piece_key(self):
+        """The planned piece this descriptor is a copy of (key without stacking's extra rounding)."""
         return (self.trace, self.padding, self.connector, self.global_cell_index, self.global_cell_count)
 
 

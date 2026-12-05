@@ -79,7 +79,28 @@ def test_plate_profiles():
         return NS(params=Params(lightweight_style=style), stack_params=StackParams(plate_print_profile=prof))
     std = plate_settings(plan(0))
     assert std["sparse_infill_density"] == "12%" and std["sparse_infill_pattern"] == "crosshatch"
-    assert std["top_shell_layers"] == 3 and std["ensure_vertical_shell_thickness"] == "disabled"
+    assert std["top_shell_layers"] == 2 and std["ensure_vertical_shell_thickness"] == "disabled"
     lat = plate_settings(plan(1))
     assert lat["sparse_infill_density"] == "30%" and lat["sparse_infill_pattern"] == "grid"
     assert plate_settings(plan(1, "slicer")) == {}
+
+
+def test_interface_gate_negative_control(tmp_path):
+    # a separator layer printed over 12 % crosshatch (no top skin under it) fails; the same layer on
+    # a closed surface passes
+    from gridflock.job import interface_support
+
+    def gcode(below):
+        lines = ["; Z_HEIGHT: 0.2", "T0", "; FEATURE: Sparse infill", "; LINE_WIDTH: 0.45", "G1 X0 Y0"]
+        for y in below:
+            lines += [f"G0 X0 Y{y}", f"G1 X20 Y{y} E1"]
+        lines += ["; Z_HEIGHT: 0.4", "T1", "; FEATURE: Sparse infill", "; LINE_WIDTH: 0.42"]
+        for x in [i * 0.42 for i in range(40)]:
+            lines += [f"G0 X{x:.2f} Y0", f"G1 X{x:.2f} Y10 E1"]
+        p = tmp_path / "g.gcode"
+        p.write_text("\n".join(lines) + "\n")
+        return interface_support(p)
+    sparse = gcode([i * 3.75 for i in range(3)])               # lines 3.75 mm apart
+    solid = gcode([i * 0.45 for i in range(23)])               # closed surface
+    assert not sparse["ok"] and sparse["max_mm"] > 3
+    assert solid["ok"] and solid["max_mm"] <= 0.5

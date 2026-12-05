@@ -14,7 +14,9 @@ import manifold3d as mf
 import numpy as np
 
 from .geometry import build_segment
-from .stacking import (Stack, StackPlan, apply_m, plate_body, mesh_arrays, area, face_regions, horizontal_faces, offset, union2d)
+from .stacking import (OUTLINE_TOL, Stack, StackPlan, apply_m, plate_body, mesh_arrays, area, closing, face_regions,
+                       fill_holes,
+                       horizontal_faces, offset, union2d)
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 VOL_TOL = 1e-3      # mm^3
@@ -177,9 +179,16 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
 
     # ---- 5. separator support
     b = sp.max_bridge
-    erode_left, weak, far, over05 = 0.0, [], 0.0, 0.0
+    erode_left, weak, far, out_sep, out_plate = 0.0, [], 0.0, 0.0, 0.0
+    tol = OUTLINE_TOL
     for i in range(1, len(levels)):
         F, T = Fm[i], Tsup[i]
+        # overhang = beyond the OUTLINE of what is directly below (lower plate + PLA props), holes
+        # filled: spans over the lower plate's cell openings are bridges (checked by the erosion)
+        # (+ gaps up to 1 mm, i.e. the prop_clearance channel between a prop and the plate beside it
+        # including where it opens at a rounded plate corner: bridged from both sides)
+        Tout = offset(fill_holes(closing(T, max(0.5, sp.prop_clearance / 2 + 0.05))), tol)
+        out_plate = max(out_plate, area(Dm[i] - Tout))
         if F.is_empty():
             continue
         unsup = F - T
@@ -189,15 +198,20 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
             if a < 2.0:
                 weak.append({"interface": i, "component_area": round(area(comp), 3), "on_lower": round(a, 3)})
         far = max(far, area(F - offset(T, sp.max_cantilever)))
-        over05 = max(over05, area(F - offset(T, 0.5)))
+        out_sep = max(out_sep, area(F - Tout))
     rep.add(5, "separator support: erode(F − T, max_bridge/2) empty", PASS if erode_left < AREA_TOL else FAIL,
             residual_mm2=erode_left)
     rep.add(5, "separator support: every component overlaps T ≥ 2 mm²", PASS if not weak else FAIL,
             weak_components=weak[:10], n_weak=len(weak))
     rep.add(5, "separator cantilever ≤ max_cantilever", PASS if far < AREA_TOL else FAIL,
             beyond_max_cantilever_mm2=far)
-    rep.add(5, "separator overhang beyond 0.5 mm (corners / bridged spans)", WARN if over05 >= AREA_TOL else PASS,
-            max_area_mm2=over05)
+    # no outline overhang at all (stacking.OUTLINE_TOL = 0.05 mm: facet differences of the r 4
+    # corner arcs and float noise, 1/8 of a line width): a separator or plate edge past the plate
+    # below cantilevers into air. Corner mismatches are removed by ordering + corner harmonization.
+    rep.add(5, "separator within the outline below", PASS if out_sep < AREA_TOL else FAIL,
+            outside_mm2=out_sep, tolerance_mm=tol)
+    rep.add(5, "plate within the outline below", PASS if out_plate < AREA_TOL else FAIL,
+            outside_mm2=out_plate, tolerance_mm=tol)
 
     # ---- 6. layer grid
     def on_grid(z):

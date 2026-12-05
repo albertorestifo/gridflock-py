@@ -27,7 +27,7 @@ Candidates, per interface (upper on lower), 6x6 solid plate:
 | **all flipped** | land (0.9 mm) | 5.7 / 4.3 mm rib centred under it | **yes, 100 %** | **~2.6 g** |
 | all flipped, hollow | land | rims either side of a 2.7 mm channel | by bridging | ~10 g |
 
-**Decision: every plate flipped, including the first**, lattice-aligned. One interface type, smallest separator, land always centred on the rib below. The bed sees only the lands (about 5 % of the footprint) **[verify adhesion on textured PEI]**; `first_plate_upright` is an escape hatch (flat ribs on the bed, but interface 1 becomes land-on-land with a 0.4 mm separator cantilever each side).
+**Decision (revised 2026-12-04): every plate flipped except the bed plate, which is upright by default** (a flipped bed plate stood on its crest lands only, about 30–40 % of its footprint, and a corner lifted in the adhoc 480 × 504 print; see material-analysis.md section 0). Originally: **every plate flipped, including the first**, lattice-aligned. One interface type, smallest separator, land always centred on the rib below. The bed sees only the lands (about 5 % of the footprint) **[verify adhesion on textured PEI]**; `first_plate_upright` is an escape hatch (flat ribs on the bed, but interface 1 becomes land-on-land with a 0.4 mm separator cantilever each side).
 
 Hollow keeps the same scheme; the separator becomes a rib-wide strip bridging rim to rim, 3 layers instead of 2. Span is 2.7 mm along a rib, but the 4-way intersections are hollow too when there are no screw sites: by arithmetic the pocket is about 5.3 mm across the diagonal **[verify from the mesh]**, hence `max_bridge = 6`. Hollow is the weakest case of this spec; test-print one interface before a full stack.
 
@@ -73,9 +73,12 @@ Pitch `P = H + n·lh` = 4.60 mm.
 
 ## 3. Regions not above the lower plate
 
-`R = D_if − offset(T, max_cantilever)`, `max_cantilever = 2.0 mm`.
-- Reach ≤ 2 mm (corner rounding mismatch): no prop; the separator simply overhangs. Reported as a warning with area.
-- Otherwise a **prop**: column under `R`, footprint `offset(R, +margin)` minus `offset(Proj(every plate it passes), prop_clearance = 0.6)`, minimum width 3 mm, standing on the bed or on the first plate top below it.
+Nothing may stand past the outline of what is directly below (2026-12-04; it used to tolerate up to `max_cantilever` = 2 mm at "outline corner mismatches", which printed as a PETG ledge in air, up to 1.66 mm, at every rounded-under-square corner).
+- **Order:** within a stack the larger outline goes lower (fewer rounded drawer corners), then the previous order (more material lower).
+- **Corner harmonization:** when a plate's outline still sticks out past the plate below only at a corner the lower plate has rounded (mirror-image pieces: SW- vs NW-rounded), the upper plate's corner is rounded too (`desc.round_corners`, r = `plate_corner_radius`). Only drawer-perimeter corners (at least one side without a connector): the notch is at the drawer wall, and no bin's locating band is touched (`tests/test_lightweight.py::test_bin_fit_harmonized_corner`, including a zero-padding seam corner). Upper plates above inherit it. DoD: 6 of 18 plates of the big stack (seg 0-2, its seam SW corner); the level order is unchanged. Section image: `docs/stack-corner-harmonization.svg` (`analysis/stack_corner_svg.py`).
+- **Padding side:** with the leftover padding split over both sides of an axis (alignment 0.5), same-size pieces from opposite ends carry it on mirrored sides, and rotations 0 / 180 cannot line up both their outlines and their cells (Alex 296 wide: 1 mm each side, so the upper piece's 1 mm strip stood past the plate below). When the plan has such an outline violation, `plan_stacks` also plans alignment 0 and 1 on each padded axis (all padding on one side; where the grid sits within a few mm of the drawer wall does not matter) and keeps the best by (build plates, stack-aspect violations, outline violations); ties keep the given alignment. DoD and adhoc already nest and are unchanged. Alex 296 × 522 / 296 × 430 (all styles) now plan with no outline violation and no more build plates than before (some with fewer).
+- `_place` scores the land outside the lower outline right after the area needing a prop.
+- `R = (D_if − offset(T, max_cantilever)) ∪ (D_if − offset(fill_holes(T), 0.05))`: anything still past the lower outline gets a **prop**: column under `R`, footprint `offset(R, +margin)` minus `offset(Proj(every plate it passes), prop_clearance = 0.6)`, minimum width 3 mm, standing on the bed or on the first plate top below it.
 - Material follows z, not part: **PLA in plate layers, PETG in separator bands**. Props therefore add zero swaps, never weld to a plate vertically (PETG band) or laterally (0.6 mm clearance), and no PETG touches the bed.
 - Solid geometry in a third part `props` (filament 1); the user may give it sparse infill. No modelled lattice.
 
@@ -126,7 +129,7 @@ for lo, up in pairs(order):
     F   = enforce_min_width(F, 0.84); F = merge_islands(F, 4 mm², 2 mm)
     n   = separator_layers_bridge if U else separator_layers
     sep += extrude(F, lo.zmax, up.z0)          # exact planes, z-distance 0
-    R   = D_if − offset(T, max_cantilever)
+    R   = (D_if − offset(T, max_cantilever)) ∪ (D_if − offset(fill_holes(T), 0.05))
     if R: props += build_props(R, order[:i], bands)
 separator = union(sep) − union(plates)
 export 3MF object: parts {plates: fil 1, separator: fil 2, props: fil 1 if any}
@@ -139,7 +142,7 @@ export 3MF object: parts {plates: fil 1, separator: fil 2, props: fil 1 if any}
 2. Plates pairwise: no contact, min z-gap = `n·lh`, xy gap to props ≥ 0.6.
 3. Coverage: `D_if − F` empty for every non-bed plate, except inside `max_cantilever` reach (W).
 4. `D_int` area = 0 (else fail: extra swaps).
-5. Separator support: `erode(F − T, max_bridge/2)` empty; every component of `F` overlaps `T` by ≥ 2 mm²; cantilever ≤ 0.5 mm, or ≤ `max_cantilever` at outline corners (W).
+5. Separator support: `erode(F − T, max_bridge/2)` empty; every component of `F` overlaps `T` by ≥ 2 mm²; cantilever ≤ `max_cantilever`; **outline**: `F − offset(fill_holes(closing(T', 0.5)), 0.05)` and `D_if − …` empty (FAIL), where `T'` is the lower plate top plus the PLA prop tops, holes are the lower plate's cell openings (bridged, covered by the erosion), the 0.5 mm closing bridges the 0.6 mm prop clearance channel, and 0.05 mm (1/8 of a line width) absorbs facet differences of the r 4 corner arcs and float noise.
 6. Every plate, separator and prop z-face lies on `k·lh` (±1e-6); `flh` multiple of `lh` (W). Hollow: roof left after slice ≥ 2·lh.
 7. Separator z-ranges are disjoint from all plate z-ranges (PETG-only layers); no PETG at z = 0.
 8. Bed plate: contact area ≥ `min_bed_contact` (W).

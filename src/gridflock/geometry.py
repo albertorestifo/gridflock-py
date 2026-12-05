@@ -62,21 +62,22 @@ def corner_punch(size, fn) -> mf.CrossSection:
     return mf.CrossSection()
 
 
-def segment_rectangle(size, connector, p: Params) -> mf.CrossSection:
-    """segment_rectangle(size, connector, include_wall=false) with plate walls = 0."""
+def segment_rectangle(size, connector, p: Params, round_corners=()) -> mf.CrossSection:
+    """segment_rectangle(size, connector, include_wall=false) with plate walls = 0.
+    round_corners (port addition): corners ("SW", "NW", "SE", "NE") rounded even next to a connector."""
     sx, sy = size
     rect = scad.square((sx, sy)).translate((-sx / 2, -sy / 2))
     r = p.plate_corner_radius
     bmin = (-sx / 2, -sy / 2)
     bmax = (sx / 2, sy / 2)
     punches = []
-    if not connector[S] and not connector[W]:
+    if (not connector[S] and not connector[W]) or "SW" in round_corners:
         punches.append(scad.apply2d(corner_punch((r, r), p.fn), scad.m_translate(bmin)))
-    if not connector[N] and not connector[W]:
+    if (not connector[N] and not connector[W]) or "NW" in round_corners:
         punches.append(scad.apply2d(corner_punch((r, r), p.fn), scad.m_translate((bmin[0], bmax[1])) @ scad.m_rotate(-90)))
-    if not connector[S] and not connector[E]:
+    if (not connector[S] and not connector[E]) or "SE" in round_corners:
         punches.append(scad.apply2d(corner_punch((r, r), p.fn), scad.m_translate((bmax[0], bmin[1])) @ scad.m_rotate(90)))
-    if not connector[N] and not connector[E]:
+    if (not connector[N] and not connector[E]) or "NE" in round_corners:
         punches.append(scad.apply2d(corner_punch((r, r), p.fn), scad.m_translate(bmax) @ scad.m_rotate(180)))
     return scad.difference2d(rect, punches)
 
@@ -219,7 +220,7 @@ def segment_parts(desc: SegmentDescriptor, p: Params) -> dict:
     sx, sy = size
     eh, th = p.extra_height, p.total_height
 
-    rect = segment_rectangle(size, conn, p)
+    rect = segment_rectangle(size, conn, p, getattr(desc, "round_corners", ()))
 
     boxes = []
     if padding[N] > 0:

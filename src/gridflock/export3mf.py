@@ -152,6 +152,9 @@ class Part:
     faces: np.ndarray  # (M, 3) int, counter-clockwise seen from outside
     filament: int = 1
     settings: dict[str, Any] | None = None  # per-part slicer overrides, e.g. {"wall_loops": 1}
+    # "normal_part" (printed) or "modifier_part" (not printed: its settings apply to the object's
+    # printed parts inside its volume)
+    subtype: str = "normal_part"
 
 
 @dataclass
@@ -672,7 +675,7 @@ def write_bambu_3mf(
             for k, val in (obj.settings or {}).items():
                 s.append(_meta(k, val, "    "))
             for part, sid, (v, f) in zip(obj.parts, part_ids, meshes):
-                s.append(f'    <part id="{sid}" subtype="normal_part">\n')
+                s.append(f'    <part id="{sid}" subtype="{part.subtype}">\n')
                 s.append(_meta("name", part.name, "      "))
                 s.append(_meta("matrix", _IDENTITY_4x4, "      "))
                 s.append(_meta("extruder", int(part.filament), "      "))
@@ -781,6 +784,8 @@ def write_part_stls(directory: str | os.PathLike, obj: StackObject) -> list[Path
 
     Files are named ``<object>_<NN>_<part>_f<filament>.stl``; import them together into Bambu
     Studio ("load as a single object with multiple parts") and assign filaments per part.
+    Modifier parts are written as ``<object>_<NN>_<part>_modifier.stl``: add them to the object as
+    a modifier (not a part) and give them the part's settings (the 3MF carries them).
     """
     d = Path(directory)
     d.mkdir(parents=True, exist_ok=True)
@@ -791,7 +796,8 @@ def write_part_stls(directory: str | os.PathLike, obj: StackObject) -> list[Path
 
     for i, part in enumerate(obj.parts):
         v, f = _check_mesh(part)
-        p = d / f"{safe(obj.name)}_{i + 1:02d}_{safe(part.name)}_f{int(part.filament)}.stl"
+        tail = "modifier" if part.subtype == "modifier_part" else f"f{int(part.filament)}"
+        p = d / f"{safe(obj.name)}_{i + 1:02d}_{safe(part.name)}_{tail}.stl"
         _write_binary_stl(p, v, f, f"{obj.name}/{part.name} filament {part.filament}")
         out.append(p)
     return out

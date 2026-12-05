@@ -38,6 +38,66 @@ The "≤ 5.9 mm skin bridge" figure in #1 measured the gap *across* the rib, not
 
 10 % crosshatch passes standard plates with only 0.2–0.3 mm to spare and fails the lattice (6.9 mm), so the default is 12 %. The correct lean profile costs about +113 g PLA and +3.9 h on DoD against the defective one, and saves 52 g and 0.7 h against the slicer defaults. The −167 g of option #1 and the "default (std)" set of section 3 are therefore void. Use the numbers above, and the final job numbers in `out/*-slice.json`.
 
+### Edge strips (2026-12-04)
+
+**Symptom.** The A2L "full" drawer, 652 × 316 mm, failed the gate with a 10.2 mm span; so did the same drawer on H2S. 640 × 316 passed.
+
+**Cause.** The cause is not wide padding. 652 = 15 cells + a half-cell filler + 0.5 mm padding per side. The failing lines (z 13.4, x = 255.6, 15.9 mm long along y) run inside the edge strip of a padded outline edge. That strip is the solid band between the outline and the first cell opening: padding + 2.15 mm (half the rib) on standard plates, or the padding alone on hollow plates, where the core starts at the grid line. It holds two wall loops per side, about 1.74 mm. When the strip is 2.6–2.9 mm wide, a ~1 mm slot is left between the inner walls. 12 % crosshatch crosses it only where a line happens to fall, and Bambu closes it under the top skin with one bridge line along the slot.
+
+`tests/padding_matrix.py` sweeps 1 set on P2S without the fix:
+- 0.1–0.2 mm steps over 0–10.5 mm, on whole and half-cell grids, standard and hollow;
+- 0.5 mm steps to 20.5 mm (filler off, job JSON only);
+- cut-edge drawers.
+
+It fails exactly for:
+
+| style | failing padding | strip width | worst span |
+|---|---|---|---|
+| standard | 0.48–0.72 mm | 2.63–2.87 mm | 10–41 mm (every bed position tried) |
+| hollow | 2.65–2.85 mm | 2.65–2.85 mm | 10–41 mm |
+| lattice | none (30 % grid, open-frame padding) | – | ≤ 3.2 mm |
+
+Everything else stays at or below 5.3 mm, including 4.5–21 mm padding. Narrower strips are walls plus gap fill, and wider ones get infill lines.
+
+**Fix.** `stacking.padding_band` adds a Bambu modifier part, `padding_band`, over every edge strip whose width is 2.3–3.2 mm (the failing window plus ≥ 0.3 mm each side). Inside it, `job.PADDING_BAND_SETTINGS` sets sparse infill to 100 %, so the slot is printed solid.
+- Depth: the strip + 0.35 mm on standard plates. On hollow plates it is the strip − 0.3 mm: a modifier reaching 0.35 mm over the hollow core's closing skin made Bambu bridge that skin lengthwise, 34 mm.
+- The Bambu CLI honours it (`subtype="modifier_part"` in `model_settings.config`), and 127 × 127 went from 39.3 mm to 4.7 mm.
+- STL exports write it as `…_padding_band_modifier.stl`.
+
+**Rejected:**
+- 30 % / 20 % grid or 25 % crosshatch inside the modifier: new 7.1–7.3 mm spans at the modifier's boundary, and 25 % crosshatch still fails at 0.5 mm.
+- A modifier on every padding up to 4 mm: +28 % on a 130 × 130 plate, for nothing.
+
+**Cost.** The cost falls only on drawers whose padding is in the window. It is about +1.0 g per 500 mm of padded edge (127 × 127 standard: 11.06 → 12.09 g; hollow 131.6: 13.09 → 15.06 g). DoD (3.5 mm padding) and adhoc 480 × 504 (9 mm / 0 mm) get no modifier, so the bridge fix changes nothing there.
+
+### Separator interfaces and bed adhesion (2026-12-04, adhoc 480 × 504 print)
+
+**Loose PETG on the padding strip.** Bambu treats the faces a plate shares with its separators as internal, because the plate and separator are parts of one object. So a plate's last layers under a separator got no top skin. Under the first separator layer of the adhoc job (z 4.4), the 9 mm padding strip at z 4.2–4.0 shows Sparse infill (12 % crosshatch) next to the top surface over the ribs. The PETG was laid onto open infill and printed as loose loops.
+
+**Fix and gate.**
+- `job.DEFAULT_OBJECT_SETTINGS["interface_shells"] = "1"`: every plate gets its top/bottom shells at each separator. Object level and project level both work in the CLI.
+- The lean plate profile now uses 2 top layers: the first bridges the infill and the second closes the surface. 3 layers cost +36 g PLA on DoD.
+- New gate, `verify_slice` "interfaces" (`job.interface_support`). On every layer whose tool set differs from the layer below, every extrusion is checked against the layer below. FAIL if any has an unsupported stretch longer than 1.0 mm. On a closed surface the longest is 0.6 mm (a PETG wall rounding a lattice corner over its 0.4 mm margin); over the old open infill they are 3.4–23 mm. G2/G3 arcs (arc fitting on X1, P1 and A1) are followed as arcs, not chords; the bridge gate's support raster does the same now.
+  - Negative control, the printed adhoc G-code: FAIL, 13.4 mm, 9571 extrusions over the limit on the 37 PETG-on-PLA layers. The PLA-on-PETG layers were ≤ 0.45 mm.
+  - After the fix: 0.19–0.25 mm on all four jobs.
+  - `tests/test_bridges.py::test_interface_gate_negative_control` holds a synthetic pair.
+
+**Corner lift.** The bed plate was printed flipped, so only its crest lands touched the bed: 4320 of 10558 mm² on adhoc, 2647 of 8885 mm² on DoD.
+- `StackParams.first_plate_upright` is now on by default, so the bed plate's whole underside is on the bed: 10558 / 8885 mm².
+- Interface 1 is then crest on crest. The separator there is kept within 0.1 mm of the crest (`_interface_footprint(lower_upright=True)`); with the usual 0.4 mm margin its outer PETG wall hung off the crest (gate: 34 mm).
+- The flip mirrors a piece, so a bed piece with padding on two adjacent sides cannot nest under the next one. Then another piece of the stack goes to the bed (`_placed_stack`), else that stack's bed plate stays flipped. Custom stacks keep their listed order.
+- Hollow bed plates stay flipped. Upright, their top (crest side, over the core cap) bridged 1.8–2.0 mm edge strips lengthwise, 36–43 mm, in 10 of the `--full` sizes. Hollow therefore keeps crest-land bed contact (DoD hollow 1884 of 8885 mm²). That is a known residual risk for corner lift.
+- Brim was not used: plates fill the bed to within 0.25 mm, so a brim would run off it or into the tower.
+
+| job | before (g PLA, PETG; time) | after |
+|---|---|---|
+| DoD | 615.15, 72.64; 25 h 38 m | 614.80, 72.42; 25 h 16 m |
+| DoD lattice | 373.20, 91.81; 16 h 05 m | 413.09, 92.43; 17 h 32 m |
+| DoD hollow (bed plate flipped) | 546.25, 64.12; 27 h 42 m | 552.12, 64.79; 27 h 26 m |
+| adhoc 480 × 504 | 912.00, 129.79; 39 h 36 m | 937.77, 130.28; 39 h 34 m |
+
+The extra PLA is what the plates should always have had: a closed surface under every separator. On standard DoD, fewer top layers on the stack-top plates offset it. Lattice gains the most, because its rims and posts now get their skins.
+
 ## 1. Where the material goes (current `jobs/dod.json`)
 
 The job is one build plate holding 2 stacks × 18 plates: 5.5×4-cell plates (234.5×168) and 1×4 strips (45.5×168). The stacks are 85.8 mm tall, with 34 swaps and 28.1 h of printing. My G-code parse matches Bambu's own totals to 0.1 g.

@@ -30,6 +30,7 @@ BASE = {"connector_intersection_puzzle": False, "numbering": False}
 SIX = {**BASE, "plate_size": [252, 252], "bed_size": [256, 256]}           # one 6x6 segment, no padding
 PADDED = {**BASE, "plate_size": [190, 150], "bed_size": [256, 256], "filler_x": 0, "filler_y": 0}  # wide padding
 DOD = case_params("dod")
+SPLIT = {**BASE, "plate_size": [252, 504], "bed_size": [256, 256]}   # two 6x6 segments, no padding, one seam
 
 STYLES = {
     "standard": {},
@@ -49,7 +50,7 @@ def P(cfg, style):
 
 @lru_cache(maxsize=None)
 def segments(cfg_name, style):
-    cfg = {"six": SIX, "padded": PADDED, "dod": DOD}[cfg_name]
+    cfg = {"six": SIX, "padded": PADDED, "dod": DOD, "split": SPLIT}[cfg_name]
     p = P(cfg, style)
     return p, [(d, g.build_segment(d, p)) for d in g.plan(p)]
 
@@ -375,3 +376,28 @@ def report():
 
 if __name__ == "__main__":
     report()
+
+
+# stacking's corner harmonization (stacking._harmonize_corners) rounds extra outline corners of a
+# piece (desc.round_corners) on the drawer perimeter, also next to a connector side. The notch must
+# not touch any bin's locating band: the corner cell keeps full fit on every side. "split" (no
+# padding at all, a seam on one side) is the worst case: the notch is right at the cell corner.
+@pytest.mark.parametrize("style", ["standard", "hollow", "lattice"])
+@pytest.mark.parametrize("cfg,segi,corner", [("dod", 2, "SW"), ("dod", 0, "NW"), ("split", 0, "NW"), ("split", 1, "SE")])
+def test_bin_fit_harmonized_corner(style, cfg, segi, corner):
+    import dataclasses
+    p, segs = segments(cfg, style)
+    d = dataclasses.replace(segs[segi][0], round_corners=(corner,))
+    m = g.build_segment(d, p)
+    assert m.volume() < segs[segi][1].volume()          # the notch is really there
+    ix = 0 if corner[1] == "W" else len(d.trace[0]) - 1
+    iy = 0 if corner[0] == "S" else len(d.trace[1]) - 1
+    centre, _ = cells(d)[(ix, iy)]
+    r = bin_fit(m, centre)
+    assert r["interference"] < 1e-6
+    for side in DIRS:
+        play, zr, contact = r[side]
+        assert play is not None and 0.15 < play < 0.40, (side, play)
+        assert zr[0] >= 0.6 and zr[1] <= 2.6, (side, zr)
+        if style != "lattice":
+            assert contact >= 34, (side, contact)

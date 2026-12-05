@@ -18,7 +18,7 @@ uv run gridflock-web            # configurator at http://127.0.0.1:8765
 uv run gridflock-stack jobs/dod.json --slice   # build + check + slice a job
 ```
 
-`--slice` needs Bambu Studio installed at `/Applications/BambuStudio.app`. It slices the generated 3MF with the Bambu Studio CLI and checks the G-code. It checks that separator layers print only with filament 2, that the number of tool changes is as expected, that the prime tower lands where it was placed, that every extrusion is on the bed and outside the printer's keep-out zones, and that no bridge spans more than 6 mm unsupported.
+`--slice` needs Bambu Studio installed at `/Applications/BambuStudio.app`. It slices the generated 3MF with the Bambu Studio CLI and checks the G-code. It checks that separator layers print only with filament 2, that the number of tool changes is as expected, that the prime tower lands where it was placed, that every extrusion is on the bed and outside the printer's keep-out zones, that no bridge spans more than 6 mm unsupported, and that every separator layer printed on a plate (and every plate layer printed on a separator) lies on a closed surface: no stretch of extrusion longer than 1 mm without the layer below under it.
 
 ## Stacked printing
 
@@ -76,16 +76,16 @@ X1 and P1 G-code is shifted by their `extruder_offset` (0, 2 mm). The G-code che
 | printer | bed (mm) | small | full: drawer, plates | height | tool changes | T1 / T0 layers | tower | max bridge |
 |---|---|---|---|---|---|---|---|---|
 | P2S | 256 × 256 × 256 | PASS | PASS 504 × 252, 1 | 28.2 | 10 | 15 / 126 | in cell | 4.7 |
-| P1S | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 5.3 |
-| X1 Carbon | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 5.3 |
-| X1 | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 5.3 |
-| X1E | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 5.3 |
-| A1 | 256 × 256 × 256 | PASS | PASS 504 × 252, 1 | 28.2 | 10 | 15 / 126 | in cell | 5.2 |
-| A1 mini | 180 × 180 × 180 | PASS | PASS 352 × 176, 1 | 28.2 | 10 | 15 / 126 | in cell | 5.2 |
-| A2L | 330 × 320 × 325 | PASS | PASS 640 × 316, 1 (see note) | 42.6 | 16 | 24 / 189 | in cell | 4.9 |
-| H2S | 340 × 320 × 340 | PASS | PASS 672 × 316, 1 | 28.2 | 10 | 15 / 126 | in cell | 5.0 |
+| P1S | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 4.7 |
+| X1 Carbon | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 4.7 |
+| X1 | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 4.7 |
+| X1E | 256 × 256 × 250 | PASS | PASS 504 × 252, 1 | 42.6 | 16 | 24 / 189 | in cell | 4.7 |
+| A1 | 256 × 256 × 256 | PASS | PASS 504 × 252, 1 | 28.2 | 10 | 15 / 126 | in cell | 4.7 |
+| A1 mini | 180 × 180 × 180 | PASS | PASS 352 × 176, 1 | 28.2 | 10 | 15 / 126 | in cell | 4.7 |
+| A2L | 330 × 320 × 325 | PASS | PASS 652 × 316, 2 | 28.2 | 4 + 10 | 6 / 63, 15 / 126 | in cell | 4.9 |
+| H2S | 340 × 320 × 340 | PASS | PASS 672 × 316, 1 | 28.2 | 10 | 15 / 126 | in cell | 4.8 |
 
-**A2L substitution:** the uniform A2L full drawer, 652 × 316, fails the bridge gate, so `tests/printer_matrix.py` with no arguments reports 17/18. The table row is `tests/printer_matrix.py a2l --only full --full-size 640 316`. It has a 10.2 mm span on the top layers of build plate 1, which carries a 210.5 mm and a 21.5 mm wide stack. The same drawer fails the same way on H2S, so the cause is that segmentation, not the printer. 640 × 316 passes.
+**Edge strips.** The A2L full drawer, 652 × 316, used to fail the bridge gate (10.2 mm). It has 0.5 mm edge padding, and a solid edge strip 2.6–2.9 mm wide leaves a ~1 mm slot that Bambu bridged lengthwise. Plates with such strips now get a solid-infill modifier over them (docs/material-analysis.md section 0, "Edge strips"). `uv run python tests/padding_matrix.py` slices the regression set; `--full` and `--sizes` run wider sweeps.
 
 **Not offered**
 
@@ -117,6 +117,7 @@ See [docs/lightweight/](docs/lightweight/) for renders and the bin-fit analysis.
 uv run python parity/compare.py   # needs openscad (manifold backend)
 uv run pytest
 uv run python tests/drawer_matrix.py   # IKEA drawer robustness matrix, needs Bambu Studio
+uv run python tests/padding_matrix.py  # edge-padding bridge regression set (P2S), needs Bambu Studio
 ```
 
 `compare.py` renders upstream with OpenSCAD and checks each segment's bounding box (0.01 mm) and XOR volume, plus the whole-plate XOR, against an exact OFF reference.

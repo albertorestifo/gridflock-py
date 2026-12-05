@@ -238,15 +238,16 @@ def _r(x, nd=3):
 
 
 def segment_ids(plan: StackPlan) -> dict:
-    """desc.key -> letter, ordered by stack then plate area (largest first)."""
+    """desc.piece_key -> letter, ordered by stack then plate area (largest first). Copies of a piece
+    whose corners the stacker harmonized (desc.round_corners) are the same piece."""
     seen = []
     for st in plan.stacks:
         for lv in st.levels:
             d = lv.plate.desc
-            if d.key not in [s.key for s in seen]:
+            if d.piece_key not in [s.piece_key for s in seen]:
                 seen.append(d)
     seen.sort(key=lambda d: (-round(d.size[0] * d.size[1], 3), d.segi))
-    return {d.key: (chr(ord("A") + i) if i < 26 else f"S{i}") for i, d in enumerate(seen)}, seen
+    return {d.piece_key: (chr(ord("A") + i) if i < 26 else f"S{i}") for i, d in enumerate(seen)}, seen
 
 
 def _tower_json(t, host_index=None):
@@ -290,12 +291,12 @@ def build_contract(e: Entry) -> dict:
     first_stack = {}
     for si, st in enumerate(plan.stacks):
         for lv in st.levels:
-            first_stack.setdefault(lv.plate.desc.key, si)
+            first_stack.setdefault(lv.plate.desc.piece_key, si)
     segments = [{
-        "id": ids[d.key], "size": [_r(v) for v in d.size],
+        "id": ids[d.piece_key], "size": [_r(v) for v in d.size],
         "cells": [_r(sum(d.trace[0]), 2), _r(sum(d.trace[1]), 2)],
-        "count": sp.sets, "stack": first_stack[d.key],
-        "build_plate": plan.stacks[first_stack[d.key]].build_plate,
+        "count": sp.sets, "stack": first_stack[d.piece_key],
+        "build_plate": plan.stacks[first_stack[d.piece_key]].build_plate,
     } for d in descs]
 
     plates = []
@@ -359,7 +360,9 @@ def layout_glb(e: Entry) -> bytes:
     placed = {}
     for st in plan.stacks:
         for lv in st.levels:
-            placed.setdefault(lv.plate.desc.key, lv.plate)
+            k = lv.plate.desc.piece_key
+            if k not in placed or (placed[k].desc.round_corners and not lv.plate.desc.round_corners):
+                placed[k] = lv.plate     # the drawer view shows the piece as planned
     descs = [pp.desc for pp in placed.values()]
     # re-tile in drawer coords from cumulative segment sizes (desc.position is centred and has gaps)
     col_w = {}
@@ -387,8 +390,8 @@ def _stack_nodes(e: Entry, si: int) -> list:
     nodes = []
     for lv in st.levels:
         pp = lv.plate
-        nodes.append((f"plate:{lv.index}:{ids[pp.desc.key]}@{si}", _tm(pp.manifold),
-                      {"level": lv.index, "z0": _r(pp.z0, 4), "z1": _r(pp.z1, 4), "segment": ids[pp.desc.key],
+        nodes.append((f"plate:{lv.index}:{ids[pp.desc.piece_key]}@{si}", _tm(pp.manifold),
+                      {"level": lv.index, "z0": _r(pp.z0, 4), "z1": _r(pp.z1, 4), "segment": ids[pp.desc.piece_key],
                        "stack": si, "plate": pp.name, "rot": pp.rot, "flipped": bool(pp.flipped)}))
         if lv.index == 0:
             continue

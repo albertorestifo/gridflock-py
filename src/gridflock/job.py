@@ -42,21 +42,29 @@ from .stack_checks import check_plan
 from .stacking import StackParams, StackPlan, mesh_arrays, plan_custom_stack, plan_stacks
 
 BAMBU_CLI = "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio"
-# Plates cover (nearly) the whole bed: a brim would leave it. Lands-only bed contact is a [verify].
-DEFAULT_OBJECT_SETTINGS = {"brim_type": "no_brim"}
+# Plates cover (nearly) the whole bed: a brim would leave it; the bed plate is upright instead
+# (StackParams.first_plate_upright: its whole underside on the bed).
+# interface_shells: Bambu treats the faces a plate shares with the separator above / below as
+# internal (same object), so a plate's last layers under a separator got only 12 % sparse infill and
+# the separator's first PETG layer printed onto open infill (loose PETG loops on the adhoc 480 x 504
+# print's 9 mm padding strip; 13.4 mm unsupported, verify_slice "interfaces"). With it, every plate
+# gets its top shells (and bottom shells) at each separator, as if printed alone.
+DEFAULT_OBJECT_SETTINGS = {"brim_type": "no_brim", "interface_shells": "1"}
 
 
 # Per-part slicer settings (verified by slicing the DoD job, docs/material-analysis.md).
 # Separators: Bambu treats the faces shared with the plates as internal and would fill the separator
 # with 15 % sparse infill; it must be a solid PETG film.
 SEPARATOR_SETTINGS = {"sparse_infill_density": "100%"}
-# Plates "lean": 12 % crosshatch sparse infill, 3 top layers, no ensure-vertical-shell (docs/material-
+# Plates "lean": 12 % crosshatch sparse infill, 2 top layers (with interface_shells every plate has them
+# under its separator: the first bridges the infill, the second closes the surface the PETG is laid
+# on; 3 cost +36 g PLA on DoD), no ensure-vertical-shell (docs/material-
 # analysis.md section 0). The earlier 0 % infill left the inside of every rib and edge strip empty and
 # Bambu closed it with bridge lines running ALONG the channel, anchored only at its ends (up to 254 mm).
 # 12 % crosshatch is the least infill that keeps every Bridge / Floating-vertical-shell line within
 # max_bridge (6 mm) of support on standard and hollow plates (verify_slice "bridges"); lattice below.
 PLATE_PROFILES = {
-    "lean": {"sparse_infill_density": "12%", "sparse_infill_pattern": "crosshatch", "top_shell_layers": 3,
+    "lean": {"sparse_infill_density": "12%", "sparse_infill_pattern": "crosshatch", "top_shell_layers": 2,
              "top_shell_thickness": 0, "ensure_vertical_shell_thickness": "disabled"},
     "slicer": {},
 }
@@ -65,6 +73,9 @@ PLATE_PROFILES = {
 # every 10-40 mm (Bambu closes them with one bridge line along the slot). 30 % grid crosses any slot
 # within ~3 mm; cheaper than 3 wall loops + 20 % crosshatch or solid (analysis/bridges/results).
 LATTICE_LEAN_EXTRA = {"sparse_infill_density": "30%", "sparse_infill_pattern": "grid"}
+# Modifier over edge strips of a critical width (stacking.padding_band): solid infill fills the ~1 mm
+# slot that 12 % crosshatch leaves unsupported there (10-41 mm bridge spans otherwise).
+PADDING_BAND_SETTINGS = {"sparse_infill_density": "100%"}
 
 
 def plate_settings(plan: StackPlan) -> dict:
@@ -78,9 +89,9 @@ def plate_settings(plan: StackPlan) -> dict:
     return out
 
 
-def _part(name, man, filament, settings=None):
+def _part(name, man, filament, settings=None, subtype="normal_part"):
     v, f = mesh_arrays(man)
-    return ex.Part(name, v, f, filament, dict(settings) if settings else None)
+    return ex.Part(name, v, f, filament, dict(settings) if settings else None, subtype)
 
 
 def stack_objects(plan: StackPlan, object_settings=None) -> list:
@@ -96,6 +107,9 @@ def stack_objects(plan: StackPlan, object_settings=None) -> list:
             # PLA props are printed like the plates: with process defaults their 15 % grid top left
             # 6.8 mm floating shells (520x480 lattice)
             parts.append(_part("props", props, 1, plate_set))
+        band = st.part("padding_band")
+        if band is not None and not band.is_empty():
+            parts.append(_part("padding_band", band, 1, PADDING_BAND_SETTINGS, "modifier_part"))
         objs.append(ex.StackObject(st.name, parts, settings=dict(object_settings or DEFAULT_OBJECT_SETTINGS),
                                    absolute_xy=True))  # vertices are bed coordinates of its build plate
     return objs
@@ -351,7 +365,13 @@ def bridge_stats(path, threshold: float = 6.0, top: int = 5, angle_tol_deg: floa
         moved = x is not None and nx is not None and (nx != x or ny != y)
         is_arc = code.startswith(("G2", "G3"))
         if e > 0 and moved and feat not in _NOT_SUPPORT:
-            cur.append((x, y, nx, ny, width / 2))   # arcs (only z-hops here) approximated by chords
+            if is_arc and ("I" in d or "J" in d):   # arc fitting (X1 / P1 / A1 processes): as polyline
+                px, py = x, y
+                for qx, qy in _arc_points(x, y, nx, ny, d.get("I", 0.0), d.get("J", 0.0), code.startswith("G2")):
+                    cur.append((px, py, qx, qy, width / 2))
+                    px, py = qx, qy
+            else:
+                cur.append((x, y, nx, ny, width / 2))
         if kind and e > 0 and moved and not is_arc:
             dx, dy = nx - x, ny - y
             L = math.hypot(dx, dy)
@@ -385,6 +405,140 @@ def bridge_summary(gcode, max_span: float) -> dict:
                      for t, s in sorted(per_tool.items())}
         ok &= all(s["over"] == 0 for s in per_tool.values())
     out["ok"] = ok
+    return out
+
+
+# ---------------------------------------------------------------------------- interface gate
+# The first layer of each separator (PETG on the plate below) and the first plate layer on each
+# separator (PLA on PETG) must print onto a closed surface. Over 12 % crosshatch the free stretches
+# are 3.4-23 mm (the PETG printed there as loose loops: adhoc 480 x 504 print, 9 mm padding strip);
+# on a closed surface the longest is 0.6 mm, where a separator wall rounds a corner over its
+# 0.4 mm margin (lattice, "Overhang wall"). A line hanging <= 1 mm (about two line widths) between
+# supported points is a short bridge; 1 mm separates the two cases with margin on both sides.
+INTERFACE_TOL = 1.0         # mm, longest unsupported stretch allowed in an interface layer
+_RASTER = 0.05              # mm per pixel
+
+
+def _arc_points(x, y, nx, ny, i, j, cw, step=0.3):
+    """Points (excluding the start) of a G2 (cw) / G3 arc from (x, y) to (nx, ny), centre (x+i, y+j)."""
+    cx, cy = x + i, y + j
+    r = math.hypot(i, j)
+    a0, a1 = math.atan2(y - cy, x - cx), math.atan2(ny - cy, nx - cx)
+    sweep = a1 - a0
+    if cw and sweep >= 0:
+        sweep -= 2 * math.pi
+    elif not cw and sweep <= 0:
+        sweep += 2 * math.pi
+    n = max(1, int(math.ceil(abs(sweep) * r / step)))
+    pts = [(cx + r * math.cos(a0 + sweep * k / n), cy + r * math.sin(a0 + sweep * k / n)) for k in range(1, n)]
+    return pts + [(nx, ny)]
+
+
+def _layers(path):
+    """Yield (z, [(tool, feature, x0, y0, x1, y1, width)]) per layer: object extrusions only."""
+    tool, z, feat, width = 0, None, None, 0.4
+    x = y = None
+    segs = []
+    for line in open(path, encoding="utf-8", errors="replace"):
+        if line.startswith(";"):
+            if line.startswith("; FEATURE:"):
+                feat = line[10:].strip()
+            elif line.startswith("; LINE_WIDTH:"):
+                width = float(line.split(":", 1)[1])
+            elif line.startswith("; Z_HEIGHT:"):
+                if z is not None:
+                    yield z, segs
+                z, segs = float(line.split(":", 1)[1]), []
+            continue
+        if line[0] == "T":
+            m = re.match(r"^T(\d+)\b", line)
+            if m and int(m.group(1)) < 255:
+                tool = int(m.group(1))
+            continue
+        if not line.startswith(("G1 ", "G0 ", "G2 ", "G3 ")):
+            continue
+        code = line.split(";", 1)[0]
+        d = dict((k, float(v)) for k, v in re.findall(r"([XYEIJ])(-?[\d.]+)", code))
+        nx, ny = d.get("X", x), d.get("Y", y)
+        if d.get("E", 0.0) > 0 and x is not None and nx is not None and (nx != x or ny != y) \
+                and feat not in _NOT_SUPPORT:
+            if code.startswith(("G2", "G3")) and ("I" in d or "J" in d):   # arc fitting (X1 / P1 / A1)
+                px, py = x, y
+                for qx, qy in _arc_points(x, y, nx, ny, d.get("I", 0.0), d.get("J", 0.0), code.startswith("G2")):
+                    segs.append((tool, feat, px, py, qx, qy, width))
+                    px, py = qx, qy
+            else:
+                segs.append((tool, feat, x, y, nx, ny, width))
+        x, y = nx, ny
+    if z is not None:
+        yield z, segs
+
+
+def _sample(segs, step):
+    a = np.array([s[2:6] for s in segs], dtype=float).reshape(-1, 4)
+    L = np.hypot(a[:, 2] - a[:, 0], a[:, 3] - a[:, 1])
+    n = np.maximum(2, np.ceil(L / step).astype(int) + 1)
+    idx = np.repeat(np.arange(len(a)), n)
+    t = np.concatenate([np.linspace(0, 1, k) for k in n]) if len(n) else np.zeros(0)
+    px = a[idx, 0] + t * (a[idx, 2] - a[idx, 0])
+    py = a[idx, 1] + t * (a[idx, 3] - a[idx, 1])
+    return idx, px, py, L, n
+
+
+def interface_support(path, tol: float = INTERFACE_TOL, top: int = 5) -> dict:
+    """Unsupported stretches in the layers where the printed tool set changes (separator on plate,
+    plate on separator). For each such layer, every extrusion (any feature, tower excluded) is
+    sampled every 0.05 mm; a point is supported when the nearest extrusion centreline of the layer
+    below is within that line's half width + 0.05 mm (EDT on a 0.05 mm raster). Returns
+    {"layers", "max_mm", "over" (extrusions with a stretch > tol), "worst": [[mm, z, tool, feature,
+    x0, y0, x1, y1]], "per_layer": [[z, tools_below, tools, max_mm, n_over]]}."""
+    from scipy.ndimage import distance_transform_edt
+    out = {"tol_mm": tol, "layers": 0, "max_mm": 0.0, "over": 0, "worst": [], "per_layer": []}
+    prev_z, prev = None, None
+    for z, segs in _layers(path):
+        if not segs:
+            continue
+        tools = sorted({s[0] for s in segs})
+        if prev is not None and tools != sorted({s[0] for s in prev}):
+            # raster of the layer below, cropped to this layer's extent
+            cur = np.array([s[2:6] for s in segs])
+            x0, y0 = cur[:, [0, 2]].min() - 2, cur[:, [1, 3]].min() - 2
+            x1, y1 = cur[:, [0, 2]].max() + 2, cur[:, [1, 3]].max() + 2
+            W, H = int((x1 - x0) / _RASTER) + 2, int((y1 - y0) / _RASTER) + 2
+            occ = np.zeros((W, H), dtype=bool)
+            _, qx, qy, _, _ = _sample(prev, _RASTER / 2)
+            ix, iy = ((qx - x0) / _RASTER).astype(int), ((qy - y0) / _RASTER).astype(int)
+            k = (ix >= 0) & (iy >= 0) & (ix < W) & (iy < H)
+            occ[ix[k], iy[k]] = True
+            dist = distance_transform_edt(~occ) * _RASTER
+            hw = float(np.median([s[6] for s in prev])) / 2 + 0.05
+            idx, px, py, L, n = _sample(segs, _RASTER)
+            jx = np.clip(((px - x0) / _RASTER).round().astype(int), 0, W - 1)
+            jy = np.clip(((py - y0) / _RASTER).round().astype(int), 0, H - 1)
+            unsup = dist[jx, jy] > hw + _RASTER   # + one pixel of raster error
+            worst_layer, n_over = 0.0, 0
+            start = 0
+            for si, cnt in enumerate(n):
+                u = unsup[start:start + cnt]
+                start += cnt
+                if not u.any():
+                    continue
+                s_ = np.concatenate(([False], u, [False])).astype(np.int8)
+                dd = np.diff(s_)
+                runs = (np.where(dd == -1)[0] - np.where(dd == 1)[0]).max()
+                mm = float(runs - 1) * L[si] / (cnt - 1) if cnt > 1 else 0.0
+                if mm > tol:
+                    n_over += 1
+                    seg = segs[si]
+                    out["worst"].append([round(mm, 2), z, seg[0], seg[1], *[round(v, 2) for v in seg[2:6]]])
+                worst_layer = max(worst_layer, mm)
+            out["layers"] += 1
+            out["over"] += n_over
+            out["max_mm"] = max(out["max_mm"], round(worst_layer, 2))
+            out["per_layer"].append([z, sorted({s[0] for s in prev}), tools, round(worst_layer, 2), n_over])
+            out["worst"] = sorted(out["worst"], reverse=True)[:top]
+        prev_z, prev = z, segs
+    out["ok"] = out["over"] == 0
     return out
 
 
@@ -465,6 +619,8 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None)
                                      round(a["object_filament_mm3"].get(1, 0.0) / sep_vol, 4)),
             "plate_features": a["features_by_tool"].get(0, {}),
             "bridges": bridge_summary(g, plan.stack_params.max_bridge),
+            # separator on plate / plate on separator layers print onto a closed surface
+            "interfaces": interface_support(g),
         })
     ok = res["returncode"] == 0 and all(
         p.get("gcode") and p["n_wrong"] == 0 and not p["layers_with_mixed_tools"] and not p["layers_outside_bands"]
@@ -473,6 +629,7 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None)
         and (p.get("separator_fill_ratio") is None or p["separator_fill_ratio"] >= 0.88)
         and abs((p["max_object_z"] or 0) - p["expected_height"]) < lh / 2
         and p["bridges"]["ok"]   # no Bridge / floating-shell line > max_bridge without support below
+        and p["interfaces"]["ok"]   # no extrusion of an interface layer > INTERFACE_TOL off the layer below
         for p in res["plates"])
     res["overall"] = "PASS" if ok else "FAIL"
     return res

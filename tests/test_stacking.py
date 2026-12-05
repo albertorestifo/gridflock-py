@@ -76,7 +76,8 @@ def test_dod_stacks(dod_plan):
         assert st.height == pytest.approx(st.n * 4.2 + (st.n - 1) * 0.6)
         assert st.swaps == 2 * (st.n - 1)
         assert all(lv.separator_layers == 3 for lv in st.levels[1:])
-        assert all(lv.plate.flipped for lv in st.levels)
+        # bed plate upright (whole underside on the bed), every other plate flipped
+        assert not st.levels[0].plate.flipped and all(lv.plate.flipped for lv in st.levels[1:])
         assert all(lv.props_pla is None and lv.props_petg is None for lv in st.levels)  # props = empty
         for lv in st.levels[1:]:
             assert lv.sep_z0 == pytest.approx(st.levels[lv.index - 1].plate.z1)
@@ -256,8 +257,9 @@ def test_no_fitting_segmentation_is_a_clear_error():
 
 @pytest.mark.parametrize("extra", [{}, {"lightweight_style": 1}])
 def test_padding_on_opposite_sides_needs_no_props(extra):
-    # alex 296 x 430: strips with 1 mm x padding and 5 mm y padding on opposite ends; the rotation
-    # choice must keep every land supported (no props, no cantilever beyond max_cantilever)
+    # alex 296 x 430: 1 mm x padding and 5 mm y padding on both sides puts same-size pieces' padding
+    # on mirrored sides; plan_stacks moves it to one side so they nest (no props, no plate edge past
+    # the plate below, no extra build plate)
     pl = plan_stacks(Params.from_dict({**BASE, "plate_size": [296, 430], "bed_size": [256, 256],
                                        "segment_strategy": "max", **extra}), StackParams(sets=2))
     assert all(lv.props_pla is None for st in pl.stacks for lv in st.levels)
@@ -289,16 +291,23 @@ def test_tower_cell_check_rejects_open_regions():
 
 
 def test_lattice_mirrored_corner_padding_gets_a_prop():
-    # 520 x 480, 2 sets, lattice: the NW and NE corner pieces (8 mm open-frame padding on opposite
-    # sides, 9 mm on the same side) share a stack; no rotation lines both paddings up, so the upper
-    # piece's 0.8 mm padding wall hangs 8 mm past the plate below. It needs a prop of at least
-    # prop_min_width (it used to be dropped as too thin -> "separator cantilever" FAIL).
-    pl = plan_stacks(Params.from_dict({**BASE, "plate_size": [520, 480], "bed_size": [256, 256],
-                                       "segment_strategy": "max", "lightweight_style": 1}), StackParams(sets=2))
+    # 520 x 480, 2 sets, lattice, padding split over both sides (the given alignment): the NW and NE
+    # corner pieces (8 mm open-frame padding on opposite sides) share a stack and no rotation lines
+    # both paddings up, so the upper piece's 0.8 mm padding wall hangs past the plate below. It
+    # needs a prop of at least prop_min_width (it used to be dropped as too thin).
+    from gridflock.stacking import _plan_stacks_once, outline_violations
+    p = Params.from_dict({**BASE, "plate_size": [520, 480], "bed_size": [256, 256],
+                          "segment_strategy": "max", "lightweight_style": 1})
+    pl = _plan_stacks_once(p, StackParams(sets=2))
     assert not any("needs a prop but none fits" in w for st in pl.stacks for w in st.warnings)
     assert any(lv.props_pla is not None for st in pl.stacks for lv in st.levels)
     rep = check_plan(pl)
     assert rep["overall"] == "PASS"
+    # plan_stacks instead moves all padding to one side: the pieces nest, no prop at all
+    pl2 = plan_stacks(p, StackParams(sets=2))
+    assert outline_violations(pl2) == 0 and len(pl2.build_plates) <= len(pl.build_plates)
+    assert all(lv.props_pla is None for st in pl2.stacks for lv in st.levels)
+    assert check_plan(pl2)["overall"] == "PASS"
 
 
 def test_tower_depth_grows_with_height():
@@ -367,7 +376,7 @@ def test_part_settings_lip_and_flush_in_3mf(tmp_path):
     sep = ms[ms.index('value="separators"'):][:600]
     assert 'key="sparse_infill_density" value="100%"' in sep          # solid separator film
     pl = ms[ms.index('value="plates"'):][:800]
-    for k, v in (("sparse_infill_density", "12%"), ("sparse_infill_pattern", "crosshatch"), ("top_shell_layers", "3"),
+    for k, v in (("sparse_infill_density", "12%"), ("sparse_infill_pattern", "crosshatch"), ("top_shell_layers", "2"),
                  ("ensure_vertical_shell_thickness", "disabled")):
         assert f'key="{k}" value="{v}"' in pl
     # flush (1->2 230, 2->1 700) in the 2x2 matrix
@@ -415,3 +424,18 @@ def test_custom_stack_universal_piece_and_order():
     assert [lv.plate.desc.segi for lv in st.levels] == [(0, 0), (0, 0), (1, 1), (1, 0)]
     assert len(pl.build_plates) == 1 and pl.build_plates[0].tower is not None
     assert check_plan(pl)["overall"] == "PASS"
+
+
+def test_no_outline_overhang_dod(dod_plan):
+    # mirror-image corner pieces (SW- vs NW-rounded): the upper ones get the lower one's rounded
+    # corner too, so no plate or separator edge stands past the plate below (was 3.2 mm2 per corner)
+    st = dod_plan.stacks[0]
+    assert [lv.plate.desc.segi for lv in st.levels] == [(0, 1)] * 6 + [(0, 0)] * 6 + [(0, 2)] * 6
+    assert all(lv.plate.desc.round_corners == ("SW",) for lv in st.levels[12:])
+    assert all(lv.plate.desc.round_corners == () for lv in st.levels[:12])
+    rep = check_plan(dod_plan)
+    for cs in rep["stacks"]:
+        for c in cs["checks"]:
+            if "within the outline below" in c["check"]:
+                assert c["status"] == "PASS" and c["outside_mm2"] < 1e-6, (cs["name"], c)
+    assert max(lv.info.get("outside_lower_outline_area", 0) for s_ in dod_plan.stacks for lv in s_.levels) < 1e-6

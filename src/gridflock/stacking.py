@@ -26,7 +26,7 @@ import numpy as np
 
 from . import constants as C
 from . import lightweight
-from .geometry import build_segment, cell_center, cell_style
+from .geometry import build_segment, cell_center, cell_style, segment_rectangle
 from .params import Params, check_supported
 from .planning import SegmentDescriptor, plan, plan_layout
 
@@ -43,7 +43,11 @@ class StackParams:
     group: str = "by_size"              # "by_size": one stack (or more, see caps) per segment size; "all"
     sets: int = 1                       # copies of the whole plate (drawers)
     max_plates_per_stack: int = 0       # 0 = only limited by max_height
-    first_plate_upright: bool = False   # escape hatch: bed plate upright (ribs on the bed)
+    # bed plate upright: its flat underside on the bed (DoD: 8885 mm2 of bed contact instead of the
+    # 2647 mm2 of crest lands a flipped plate has; a flipped bed plate's corner lifted on the adhoc
+    # 480 x 504 print). Interface 1 is then crest on crest (separator kept on the crest). Not for
+    # hollow plates (_placed_stack) and not when the bed piece cannot nest under the next one.
+    first_plate_upright: bool = True
     tip_slice: float | None = None      # None = auto (smallest s >= min_edge_land putting H on the grid)
     min_edge_land: float = 0.4
     separator_material: str = "petg"    # "petg" | "support_pla" (informational; filament 2)
@@ -141,6 +145,7 @@ class PlacedPlate:
     z1: float
     z0_layers: int
     z1_layers: int
+    padding_band: mf.Manifold | None = None   # slicer modifier volume over narrow edge padding (bed frame)
 
     @property
     def name(self) -> str:
@@ -196,11 +201,15 @@ class Stack:
         return len(self.levels)
 
     def part(self, kind: str) -> mf.Manifold | None:
-        """Combined body of one part kind: 'plates', 'separator' (incl. PETG prop bands), 'props'."""
+        """Combined body of one part kind: 'plates', 'separator' (incl. PETG prop bands), 'props',
+        'padding_band' (slicer modifier volume, see padding_band())."""
         bodies = []
         for lv in self.levels:
             if kind == "plates":
                 bodies.append(lv.plate.manifold)
+            elif kind == "padding_band":
+                if lv.plate.padding_band is not None:
+                    bodies.append(lv.plate.padding_band)
             elif kind == "separator":
                 bodies += [m for m in (lv.separator, lv.props_petg) if m is not None and not m.is_empty()]
             elif kind == "props":
@@ -299,6 +308,19 @@ def union2d(items) -> mf.CrossSection:
     if len(items) == 1:
         return items[0]
     return mf.CrossSection.batch_boolean(items, mf.OpType.Add)
+
+
+def fill_holes(cs: mf.CrossSection) -> mf.CrossSection:
+    """The region inside the outer contours of cs (holes filled): a plate's outline."""
+    if cs is None or cs.is_empty():
+        return _empty2d()
+    outer = [c for c in cs.to_polygons() if len(c) > 2 and _signed_area(c) > 0]
+    return mf.CrossSection(outer, mf.FillRule.Positive) if outer else _empty2d()
+
+
+def _signed_area(c) -> float:
+    a = np.asarray(c, dtype=float)
+    return 0.5 * float(np.sum(a[:, 0] * np.roll(a[:, 1], -1) - np.roll(a[:, 0], -1) * a[:, 1]))
 
 
 def offset(cs: mf.CrossSection, d: float) -> mf.CrossSection:
@@ -450,6 +472,68 @@ def auto_tip_slice(base_height: float, p: Params, sp: StackParams) -> tuple[floa
 _BODY_CACHE: dict = {}
 _BODY_CACHE_MAX = 256
 
+# Edge strips of a critical width (docs/material-analysis.md section 0, "Edge strips"). The solid strip
+# between a padded outline edge and the first cell opening (standard: padding + half the 4.3 mm rib;
+# hollow with a closed core: the padding, the core starts at the grid line) holds two wall loops on
+# each side. When it is 2.6-2.9 mm wide (standard padding 0.48-0.72 mm, hollow 2.65-2.85 mm) the
+# ~1 mm left between the inner walls gets 12 % crosshatch only where a line happens to cross it,
+# and Bambu closes it under the top skin with one bridge line ALONG the slot: 10-41 mm unsupported
+# on every bed position tried (tests/padding_matrix.py; 652 x 316 on A2L / H2S has 0.5 mm padding).
+# Narrower strips are walls + gap fill, wider ones get infill lines. Such strips get a slicer
+# modifier volume (job.PADDING_BAND_SETTINGS: solid infill), so the slot is filled. The risk window
+# below is the failing one with >= 0.3 mm margin each side; outside it the plate is unchanged.
+EDGE_STRIP_RIB = C.BASEPLATE_PROFILE[3][0] - C.BASEPLATE_PROFILE[1][0]   # 2.15, half rib beyond the grid line
+EDGE_STRIP_RISK = (2.3, 3.2)       # strip widths (mm) that get the modifier; fails seen 2.62-2.88
+# band depth beyond the strip. Standard: 0.35 into the cell opening (no material there). Hollow:
+# 0.3 short of the core, whose closing skin the modifier must not touch (overlapping it by 0.35 made
+# Bambu bridge that skin lengthwise, 34 mm); the slot is in the middle of the strip either way.
+PADDING_BAND_MARGIN = {"standard": 0.35, "hollow": -0.3}
+
+
+def edge_strip_widths(desc: SegmentDescriptor, bp: Params) -> list | None:
+    """Solid edge-strip width (mm) of each side N, E, S, W (None: side without padding), or None for
+    open-frame padding (lattice / open_frame_padding / hollow_padding = open frame: no solid strip)."""
+    q = lightweight.effective_params(bp)
+    if (q.lightweight_style == lightweight.STYLE_LATTICE or q.open_frame_padding
+            or (q.hollow and q.hollow_padding == C.HOLLOW_PADDING_OPEN_FRAME)):
+        return None
+    beyond = 0.0 if q.hollow else EDGE_STRIP_RIB
+    return [pad + beyond if pad > 0 else None for pad in desc.padding]
+
+
+def padding_band(desc: SegmentDescriptor, bp: Params) -> mf.CrossSection | None:
+    """Segment-local 2D region over every edge strip whose width is within EDGE_STRIP_RISK (strip
+    + PADDING_BAND_MARGIN deep), clipped to the outline; None when there is none."""
+    widths = edge_strip_widths(desc, bp)
+    if widths is None:
+        return None
+    sx, sy = desc.size
+    risky = [w is not None and EDGE_STRIP_RISK[0] <= w <= EDGE_STRIP_RISK[1] for w in widths]
+    # a band ends where it meets a wider (not banded) padding strip of the next side: a modifier
+    # boundary running through a wide solid region made Bambu bridge along it (Kallax 275 x 307:
+    # 6.5 mm padding beside a 1 mm one, 6.5 mm span)
+    cut = [w if (w is not None and not r) else 0.0 for w, r in zip(widths, risky)]
+    strips = []
+    for side, w in enumerate(widths):
+        if not risky[side]:
+            continue
+        w += PADDING_BAND_MARGIN["hollow" if bp.hollow else "standard"]
+        y0, y1 = -sy / 2 + cut[C.SOUTH], sy / 2 - cut[C.NORTH]
+        x0, x1 = -sx / 2 + cut[C.WEST], sx / 2 - cut[C.EAST]
+        if side == C.NORTH:
+            strips.append(mf.CrossSection.square((x1 - x0, w)).translate((x0, sy / 2 - w)))
+        elif side == C.SOUTH:
+            strips.append(mf.CrossSection.square((x1 - x0, w)).translate((x0, -sy / 2)))
+        elif side == C.EAST:
+            strips.append(mf.CrossSection.square((w, y1 - y0)).translate((sx / 2 - w, y0)))
+        else:
+            strips.append(mf.CrossSection.square((w, y1 - y0)).translate((-sx / 2, y0)))
+    if not strips:
+        return None
+    band = (segment_rectangle(desc.size, desc.connector, lightweight.effective_params(bp), desc.round_corners)
+            ^ union2d(strips))
+    return None if band.is_empty() else band
+
 
 def plate_body(desc: SegmentDescriptor, bp: Params, layer_height: float) -> mf.Manifold:
     """The plate as stacked: build_segment(desc, bp) (segment-local frame, upright), cached.
@@ -597,15 +681,67 @@ def _tip_and_build_params(p: Params, sp: StackParams, descs) -> tuple:
     return s, bp, h, warns
 
 
+def outline_violations(plan: StackPlan) -> int:
+    """Interfaces where a plate stands past the outline of the plate below (props or not)."""
+    return sum(1 for st in plan.stacks for lv in st.levels[1:]
+               if lv.info.get("outside_lower_outline_area", 0.0) > 1e-3)
+
+
 def plan_stacks(params, sp: StackParams | dict | None = None) -> StackPlan:
     """Plan every stack and pack the stacks onto as few build plates as possible.
 
     segment_strategy="max" without an explicit segment_plan_x/y: the segmentation is searched
     (planning.axis_split_options per axis) and the candidate with the fewest build plates wins,
     then the fewest stacks / segments, then the lowest max stack height / fewest swaps.
+
+    Padding side (segment_strategy="max"): with the padding split over both sides of an axis,
+    same-size pieces from opposite ends carry it on mirrored sides, and rotations 0 / 180 cannot
+    line them up: the upper one's padding strip stands past the plate below (outline_violations).
+    Then the grid is also tried at alignment 0 and 1 on that axis (all padding on one side: where
+    the grid sits within the drawer's margin does not matter), and the plan with the fewest build
+    plates, then aspect violations, then outline violations wins; ties keep the given alignment.
     """
     p = params if isinstance(params, Params) else Params.from_dict(params)
     sp = sp if isinstance(sp, StackParams) else StackParams.from_dict(sp)
+    searchable = p.segment_strategy == "max" and not p.segment_plan_x and not p.segment_plan_y
+    try:
+        best, err = _plan_stacks_once(p, sp), None
+    except ValueError as e:     # e.g. the props a mirrored padding needs push a stack off the bed
+        if not searchable:
+            raise
+        best, err = None, e
+    if not searchable or (best is not None and outline_violations(best) == 0):
+        return best
+
+    def key(pl):
+        n_aspect = sum(1 for w in pl.warnings if "max_stack_aspect" in w)
+        return (len(pl.build_plates), n_aspect, outline_violations(pl))
+
+    al = tuple(p.alignment)
+    lay = plan_layout(p.replace(stacked_print=False))
+    pad = lay.plate_padding
+    axes = [[al[0]] + ([0.0, 1.0] if pad[C.WEST] > 0 and pad[C.EAST] > 0 else []),
+            [al[1]] + ([0.0, 1.0] if pad[C.SOUTH] > 0 and pad[C.NORTH] > 0 else [])]
+    best_key = key(best) if best is not None else (math.inf,)
+    for ax in axes[0]:
+        for ay in axes[1]:
+            if (ax, ay) == al:
+                continue
+            try:
+                pl = _plan_stacks_once(p.replace(alignment=(ax, ay)), sp)
+            except ValueError:
+                continue
+            k = key(pl)
+            if k < best_key:
+                best, best_key = pl, k
+                best.warnings.append(f"alignment {list(al)} -> {[ax, ay]}: padding on one side so same-size "
+                                     "pieces nest (no plate edge past the plate below)")
+    if best is None:
+        raise err
+    return best
+
+
+def _plan_stacks_once(p: Params, sp: StackParams) -> StackPlan:
     check_supported(p)
     if sp.sets < 1:
         raise ValueError("sets must be >= 1")
@@ -669,9 +805,12 @@ def plan_stacks(params, sp: StackParams | dict | None = None) -> StackPlan:
                      f"aspect {v['aspect']:.2f} > max_stack_aspect {sp.max_stack_aspect:g} (splitting it would "
                      "need another build plate); PLA/PETG interfaces hold by friction only")
     for key, chunk in chunks:
-        items = sorted(chunk, key=lambda it: (-round(local(it[0], True).proj.area(), 3), cls_of[it[0].key], it[1]))
+        # containment first: the larger outline (fewer rounded drawer corners) lower, so a square
+        # corner never stands on a rounded one; then the existing order (more material lower)
+        items = sorted(chunk, key=lambda it: (-round(area(outline2d(it[0], bp)), 3),
+                                              -round(local(it[0], True).proj.area(), 3), cls_of[it[0].key], it[1]))
         name = f"stack{len(preps) + 1}" + ("" if key == "all" else f"_{items[0][0].size[0]:g}x{items[0][0].size[1]:g}")
-        preps.append(_prepare_stack(name, items, local, sp))
+        preps.append(_prepare_stack(name, items, local, sp, bp))
 
     # ---- pack stacks onto build plates
     rects = [(pr["dims"][0], pr["dims"][1], bool(pr["has_cell"]), pr["n"], _stack_height(pr["n"], H_layers, sp))
@@ -734,7 +873,7 @@ def plan_custom_stack(pieces, params, sp: StackParams | dict | None = None, name
             cls_of[d.key] = len(classes)
             classes.append(L)
     items = [(d, si) for d, n in pieces for si in range(n)]
-    pr = _prepare_stack(name, items, local, sp)
+    pr = _prepare_stack(name, items, local, sp, bp, reorder=False)   # the listed order is kept
     rect = (pr["dims"][0], pr["dims"][1], bool(pr["has_cell"]), pr["n"], _stack_height(pr["n"], H_layers, sp))
     bins = pack_stacks([rect], sp)
     (idx, cx, cy, rot), = bins[0]["items"]
@@ -1126,11 +1265,98 @@ def _clear_shift(boxes, tb, dx, dy, W, D, m, tm, zones, zc, overlaps):
 
 
 # ============================================================================ one stack
-def _prepare_stack(name, items, local, sp):
+def outline2d(desc: SegmentDescriptor, bp: Params) -> mf.CrossSection:
+    """Segment-local outer outline of a plate (outline corners rounded as built)."""
+    return segment_rectangle(desc.size, desc.connector, lightweight.effective_params(bp), desc.round_corners)
+
+
+_OUTLINE_CORNERS = {"SW": (-1, -1), "NW": (-1, 1), "SE": (1, -1), "NE": (1, 1)}
+_CORNER_SIDES = {"SW": (C.SOUTH, C.WEST), "NW": (C.NORTH, C.WEST), "SE": (C.SOUTH, C.EAST), "NE": (C.NORTH, C.EAST)}
+OUTLINE_TOL = 0.05   # mm: outline excess tolerated (polygon facets of the r = 4 arcs differ by < 0.01)
+
+
+def _harmonize_corners(placed, local, bp):
+    """Bottom-up: every plate's outline must lie within the outline of the plate below. Where it
+    does not because the lower plate has a rounded drawer corner under a square corner of the
+    upper one (mirror-image pieces that cannot nest by ordering alone), the upper corner is rounded
+    too (desc.round_corners, same radius). Only corners on the drawer perimeter (at least one side
+    without a connector) are rounded: they lie in the padding at the drawer wall, so this leaves a
+    <= 4 mm notch at the wall and no cell's locating band is touched (tests/test_stacking.py)."""
+    r = lightweight.effective_params(bp).plate_corner_radius
+    out = list(placed)
+    below = None
+    for i, (d, si, fl, rot, M, L) in enumerate(out):
+        O = apply_m2(apply_m2(outline2d(d, bp), L.base), M)
+        if below is not None:
+            excess = O - offset(below, OUTLINE_TOL)
+            if area(excess) > 1e-4:
+                add = []
+                sx, sy = d.size
+                for name, (ux, uy) in _OUTLINE_CORNERS.items():
+                    if name in d.round_corners:
+                        continue
+                    if all(d.connector[sd] for sd in _CORNER_SIDES[name]):
+                        continue   # interior seam corner: rounding would open a hole between pieces
+                    q = M @ L.base @ np.array([ux * sx / 2, uy * sy / 2, 0.0, 1.0])
+                    near = excess ^ mf.CrossSection.circle(r * 1.5, 32).translate((float(q[0]), float(q[1])))
+                    if area(near) <= 1e-4:
+                        continue
+                    # only a corner mismatch: rounding this corner must remove all the excess near it
+                    trial = replace(d, round_corners=tuple(sorted(set(d.round_corners) | {name})))
+                    Ot = apply_m2(apply_m2(outline2d(trial, bp), L.base), M)
+                    if area((Ot - offset(below, OUTLINE_TOL)) ^ near) <= 1e-4:
+                        add.append(name)
+                if add:
+                    d = replace(d, round_corners=tuple(sorted(set(d.round_corners) | set(add))))
+                    L = local(d, fl)
+                    out[i] = (d, si, fl, rot, M, L)
+                    O = apply_m2(apply_m2(outline2d(d, bp), L.base), M)
+        below = O
+    return out
+
+
+def _outside_lower(placed) -> list:
+    """Per interface: land of the upper plate outside the lower plate's outline (mm2)."""
+    return [area(apply_m2(placed[k][5].d_if, placed[k][4])
+                 - offset(fill_holes(apply_m2(placed[k - 1][5].top, placed[k - 1][4])), OUTLINE_TOL))
+            for k in range(1, len(placed))]
+
+
+def _placed_stack(items, local, sp, bp, reorder=True):
+    """Placement + corner harmonization. With first_plate_upright the bed plate is a mirror image
+    of the flipped plates above (the flip swaps its padding sides), so a piece with padding on two
+    adjacent sides cannot nest under the next one: then another piece of the stack goes to the bed
+    (one whose upright outline contains the plate above), else the bed plate is flipped too."""
+    if sp.first_plate_upright and bp.hollow:
+        # an upright hollow plate's top (crest side, core cap) bridged its 1.8-2.0 mm edge strips
+        # lengthwise (36-43 mm, tests/padding_matrix.py --full): hollow bed plates stay flipped
+        sp = replace(sp, first_plate_upright=False)
+    placed = _harmonize_corners(_place(items, local, None, sp), local, bp)
+    if not sp.first_plate_upright or len(placed) < 2 or max(_outside_lower(placed)) <= 1e-3:
+        return placed
+    seen = {items[0][0].piece_key}
+    for j, it in enumerate(items if reorder else []):
+        if it[0].piece_key in seen:
+            continue
+        seen.add(it[0].piece_key)
+        alt = _harmonize_corners(_place([it] + items[:j] + items[j + 1:], local, None, sp), local, bp)
+        if max(_outside_lower(alt)) <= 1e-3:
+            return alt
+    return _harmonize_corners(_place(items, local, None, replace(sp, first_plate_upright=False)), local, bp)
+
+
+def _prepare_stack(name, items, local, sp, bp, reorder=True):
     """xy placement of the plates of one stack in a stack-local frame centred on its bbox."""
-    placed = _place(items, local, None, sp)
+    placed = _placed_stack(items, local, sp, bp, reorder)
     projs = [apply_m2(L.proj, M) for (_, _, _, _, M, L) in placed]
-    x0, y0, x1, y1 = union2d(projs).bounds()
+    # props (built per build plate later) may stand past the plates: reserve their largest
+    # possible foot (offset(R, prop_min_width + prop_clearance), _build_props) in the stack's bbox
+    reach = []
+    for k in range(1, len(placed)):
+        R = needs_prop(apply_m2(placed[k][5].d_if, placed[k][4]), apply_m2(placed[k - 1][5].top, placed[k - 1][4]), sp)
+        if area(R) >= 1e-3:
+            reach.append(offset(R, sp.prop_min_width + sp.prop_clearance))
+    x0, y0, x1, y1 = union2d(projs + reach).bounds()
     c = m_translate(-(x0 + x1) / 2, -(y0 + y1) / 2, 0)
     placed = [(d, si, fl, rot, c @ M, L) for (d, si, fl, rot, M, L) in placed]
     has_cell = any(L.full_cells for (*_, L) in placed)
@@ -1161,22 +1387,22 @@ def _build_plate(bi, members, local, cls_of, bp, sp, H_layers) -> "BuildPlate":
         s_["feet"], s_["infos"] = [None], [{}]
         D, T, projs = s_["D"], s_["T"], s_["projs"]
         for i in range(1, len(s_["placed"])):
-            F, u_area = _interface_footprint(D[i], T[i - 1], projs[i], projs[i - 1], s_["keepout"], sp)
+            F, u_area = _interface_footprint(D[i], T[i - 1], projs[i], projs[i - 1], s_["keepout"], sp,
+                                             lower_upright=not s_["placed"][i - 1][2])
             if u_area > 0:
                 n_plate = max(n_plate, sp.separator_layers_bridge)
-            R = D[i] - offset(T[i - 1], sp.max_cantilever)
+            R = needs_prop(D[i], T[i - 1], sp)
             over = F - T[i - 1]
             beyond = area(over - offset(T[i - 1], 0.5))
+            # past the lower plate's outline (not over its cell openings, which the separator bridges)
+            outside = area(F - offset(fill_holes(T[i - 1]), OUTLINE_TOL))
             s_["infos"].append({"D_if_area": area(D[i]), "T_area": area(T[i - 1]), "F_area": area(F),
                                 "unsupported_span_area": u_area, "overhang_area": area(over),
-                                "overhang_beyond_0.5_area": beyond, "needs_prop_area": area(R)})
-            if beyond > 1e-3 and area(R) < 1e-3:
-                if u_area > 0 and area(D[i] - offset(T[i - 1], 0.5)) > 10.0:
-                    s_["warnings"].append(f"interface {i}: separator bridges open spans of the lower plate "
-                                          f"({beyond:.1f} mm2 more than 0.5 mm from support)")
-                else:
-                    s_["warnings"].append(f"interface {i}: separator overhangs the lower plate by up to "
-                                          f"{sp.max_cantilever} mm over {beyond:.2f} mm2 (outline corner mismatch)")
+                                "overhang_beyond_0.5_area": beyond, "outside_lower_outline_area": outside,
+                                "needs_prop_area": area(R)})
+            if beyond > 1e-3 and area(R) < 1e-3 and u_area > 0 and area(D[i] - offset(T[i - 1], 0.5)) > 10.0:
+                s_["warnings"].append(f"interface {i}: separator bridges open spans of the lower plate "
+                                      f"({beyond:.1f} mm2 more than 0.5 mm from support)")
             s_["feet"].append(F)
 
     stacks = []
@@ -1186,9 +1412,15 @@ def _build_plate(bi, members, local, cls_of, bp, sp, H_layers) -> "BuildPlate":
             z0l = i * (H_layers + n_plate)
             z1l = z0l + H_layers
             M3 = m_translate(0, 0, round(z0l * lh, 9)) @ M @ L.base
-            man = apply_m(plate_body(d, bp, lh), M3)
-            pp = PlacedPlate(desc=d, set_index=si, congruence_class=cls_of[d.key], flipped=fl, rot=rot, matrix=M3,
-                             manifold=man, z0=round(z0l * lh, 9), z1=round(z1l * lh, 9), z0_layers=z0l, z1_layers=z1l)
+            body = plate_body(d, bp, lh)
+            man = apply_m(body, M3)
+            band = padding_band(d, bp)
+            if band is not None:
+                bb = body.bounding_box()
+                band = apply_m(mf.Manifold.extrude(band, bb[5] - bb[2]).translate((0, 0, bb[2])), M3)
+            pp = PlacedPlate(desc=d, set_index=si, congruence_class=cls_of.get(d.key, cls_of.get(d.piece_key, -1)), flipped=fl, rot=rot, matrix=M3,
+                             manifold=man, z0=round(z0l * lh, 9), z1=round(z1l * lh, 9), z0_layers=z0l, z1_layers=z1l,
+                             padding_band=band)
             lv = Level(index=i, plate=pp, info=s_["infos"][i])
             if i > 0:
                 lo = levels[i - 1].plate
@@ -1200,7 +1432,7 @@ def _build_plate(bi, members, local, cls_of, bp, sp, H_layers) -> "BuildPlate":
                     lv.separator = mf.Manifold.extrude(F, pp.z0 - lo.z1).translate((0, 0, lo.z1))
             levels.append(lv)
         for i in range(1, len(levels)):
-            R = s_["D"][i] - offset(s_["T"][i - 1], sp.max_cantilever)
+            R = needs_prop(s_["D"][i], s_["T"][i - 1], sp)
             if area(R) >= 1e-3:
                 _build_props(levels, i, R, s_["T"], s_["projs"], sp, s_["warnings"])
         st = Stack(name=s_["name"], levels=levels, tower=tower if host == k else None,
@@ -1244,7 +1476,8 @@ def _place(chunk, local, cls_of, sp):
 
     Per plate, among the allowed rotations and the four lattice anchorings, pick the one that
     leaves the least of its land without support: first the area needing a prop (beyond
-    max_cantilever), then the area beyond 0.5 mm of the lower top, then the largest overlap.
+    max_cantilever), then the land outside the lower plate's outline, then the area beyond 0.5 mm
+    of the lower top, then the largest overlap.
     (Overlap alone ties for segments whose paddings sit on different sides.)"""
     placed = []  # (desc, set, flipped, rot, M_xy (4x4 without z), L)
     prev = None
@@ -1264,22 +1497,22 @@ def _place(chunk, local, cls_of, sp):
             pT = pL.top
             pT_c = offset(pT, sp.max_cantilever)
             pT_h = offset(pT, 0.5)
+            pT_o = offset(fill_holes(pT), OUTLINE_TOL)
             pb = _block_after(pL, 0)
             rb = pproj.bounds()
             ref_dims = (rb[2] - rb[0], rb[3] - rb[1])
             best = None
             for rot in _allowed_rots(L, ref_dims):
                 b = _block_after(L, rot)
-                for ax in ("min", "max"):
-                    for ay in ("min", "max"):
-                        tx = (pb[0] - b[0]) if ax == "min" else (pb[2] - b[2])
-                        ty = (pb[1] - b[1]) if ay == "min" else (pb[3] - b[3])
-                        M = m_translate(tx, ty, 0) @ m_rot_z(rot)
-                        Dm = apply_m2(L.d_if, M)
-                        score = (round(area(Dm - pT_c), 3), round(area(Dm - pT_h), 3),
-                                 -round(area(apply_m2(L.proj, M) ^ pproj), 3))
-                        if best is None or score < best[0]:
-                            best = (score, rot, M)
+                anchors = [(pb[0] - b[0] if ax == "min" else pb[2] - b[2], pb[1] - b[1] if ay == "min" else pb[3] - b[3])
+                           for ax in ("min", "max") for ay in ("min", "max")]
+                for tx, ty in anchors:
+                    M = m_translate(tx, ty, 0) @ m_rot_z(rot)
+                    Dm = apply_m2(L.d_if, M)
+                    score = (round(area(Dm - pT_c), 3), round(area(Dm - pT_o), 3), round(area(Dm - pT_h), 3),
+                             -round(area(apply_m2(L.proj, M) ^ pproj), 3))
+                    if best is None or score < best[0]:
+                        best = (score, rot, M)
             memo[key] = best
         _, rot, Mrel = memo[key]
         M = pM @ Mrel
@@ -1293,10 +1526,17 @@ def _rot_of(M) -> int:
     return {(1, 0): 0, (0, 1): 90, (-1, 0): 180, (0, -1): 270}[(int(round(c)), int(round(s_)))]
 
 
-def _interface_footprint(D_if, T, proj_up, proj_lo, keepout, sp):
-    """Spec section 2 steps 1-4. Returns (F, U_area, info)."""
+def _interface_footprint(D_if, T, proj_up, proj_lo, keepout, sp, lower_upright=False):
+    """Spec section 2 steps 1-4. Returns (F, U_area, info).
+
+    lower_upright (first_plate_upright, interface 1): the lower top is the narrow profile crest,
+    land on land; the separator margin would hang ~0.4 mm off both sides of it and its outer
+    PETG wall printed in air (interface gate, 34 mm stretches on DoD). There the margin is kept
+    within 0.1 mm of the crest."""
     m, b = sp.separator_margin, sp.max_bridge
     F0 = offset(D_if, m)
+    if lower_upright:
+        F0 = union2d([F0 ^ offset(T, 0.1), D_if])
     U = (F0 - T) - offset(T, 0.5)
     u_area = area(U)
     if u_area < 1e-3:
@@ -1341,18 +1581,30 @@ def _min_feature(F, clip, sp, w_open=0.4, w_min=0.84, min_area=4.0, merge_dist=2
     return union2d([F] + extra)
 
 
+def needs_prop(D, T, sp) -> mf.CrossSection:
+    """Land of the upper plate that needs a prop: farther than max_cantilever from the lower top,
+    or outside the lower plate's outline at all (beyond OUTLINE_TOL: a separator edge past the plate
+    below cantilevers into air; e.g. a mirrored open-frame padding wall 1.6 mm past it)."""
+    return union2d([D - offset(T, sp.max_cantilever), D - offset(fill_holes(T), OUTLINE_TOL)])
+
+
 def _build_props(levels, i, R, T, projs, sp, warnings):
     # at least prop_min_width wide: R is often a thin wall (e.g. the 0.8 mm outer wall of an
     # open-frame padding hanging past the plate below), which a margin-only offset would leave
     # narrower than the opening below and drop (lattice 520x480, 2 sets: mirrored corner pieces)
     P = offset(R, max(sp.separator_margin, sp.prop_min_width / 2))
+    if opening(P - union2d([offset(pr, sp.prop_clearance + 0.02) for pr in projs[:i]]),
+               sp.prop_min_width / 2 - 1e-3).is_empty():
+        # a narrow overhang (< prop_min_width + clearance past the plates below): widen outward
+        P = offset(R, sp.prop_min_width + sp.prop_clearance)
     stand = None
     for j in range(i - 1, -1, -1):
-        if area(P ^ T[j]) >= 0.5 * area(P):
+        if area(R ^ T[j]) >= 0.5 * area(R):   # the overhang itself (not the widened foot) is over T[j]
             stand = j
             break
     passed = range(stand + 1 if stand is not None else 0, i)
-    foot = P - union2d([offset(projs[k], sp.prop_clearance) for k in passed])
+    # (+0.02: the round-join offset is a polygon whose chords come up to 0.013 mm closer)
+    foot = P - union2d([offset(projs[k], sp.prop_clearance + 0.02) for k in passed])
     if stand is not None:
         foot = foot ^ T[stand]
     foot = opening(foot, sp.prop_min_width / 2 - 1e-3)
