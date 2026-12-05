@@ -120,7 +120,7 @@ Plates never share a layer with a separator, so separator layers are PETG, plus 
   - DoD: 34 → 68 changes, +12.2 g PLA, +1.7 g PETG, +48 min. Per interface that is 0.82 g and 2.8 min.
   - adhoc, 47 plates: 92 → 184 changes, +26.6 g PLA, +0.6 g PETG, +1 h 06 min. Per interface that is 0.59 g and 1.4 min.
   - Both are within the ~930 mm³ flush per extra pair.
-- Cheaper option, not the default: `separator_layers` 2 with anchors. DoD then has 34 changes, 613.4 g PLA, 47.7 g PETG and 24 h 08 min, cheaper than today's 3 layers without anchors. It goes back to the 2-layer PETG film that the Bambu PLA/PETG wiki's 3 layers replaced, and has not been printed.
+- Default since the 4th print attempt: `separator_layers` 2 with anchors (reviewed: the film lies on a solid skin with interface_shells, the anchors do the holding, and the PETG→PLA change falls before the top anchor layer). Unprinted; print `jobs/test-2layer-anchors.json` first. Earlier note: DoD then has 34 changes, 613.4 g PLA, 47.7 g PETG and 24 h 08 min, cheaper than today's 3 layers without anchors. It goes back to the 2-layer PETG film that the Bambu PLA/PETG wiki's 3 layers replaced, and has not been printed.
 - swaps without anchors = `2·(N−1)`, independent of separator thickness
 - height = `N·H + (N−1)·n·lh`; N_max at 256 mm = 55
 

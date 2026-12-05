@@ -27,7 +27,7 @@ Upstream prints a stack as a single body with air gaps between the plates, so it
 | part | filament | content |
 |---|---|---|
 | `plates` | 1 (PLA) | every plate, flipped upside down, on the layer grid, plus the breakaway anchors |
-| `separators` | 2 (PETG) | 3-layer interface under each plate, printed solid |
+| `separators` | 2 (PETG) | 2-layer (0.4 mm) film under each plate, printed solid; 3 layers where it bridges an open span |
 
 How the stack is built:
 

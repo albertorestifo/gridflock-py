@@ -1,0 +1,48 @@
+{
+  "name": "test-2layer-anchors",
+  "out_dir": "out",
+  "params": {
+    "plate_size": [
+      480,
+      504
+    ],
+    "bed_size": [
+      256,
+      256
+    ],
+    "connector_intersection_puzzle": false,
+    "numbering": false,
+    "remove_bottom_lip": true,
+    "segment_strategy": "max",
+    "segment_bed_margin": 20,
+    "segment_plan_x": [
+      4,
+      3,
+      4
+    ],
+    "segment_plan_y": [
+      4,
+      4,
+      4
+    ]
+  },
+  "stack": {},
+  "custom_stack": {
+    "note": "Short test: 4 universal padded 177x168 plates, 2-layer PETG separators with PLA anchors. Print before the 47-plate ad-hoc job.",
+    "pieces": [
+      {
+        "segi": [
+          0,
+          0
+        ],
+        "count": 4,
+        "connector": [
+          false,
+          true,
+          false,
+          false
+        ]
+      }
+    ]
+  }
+}

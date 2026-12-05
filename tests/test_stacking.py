@@ -77,11 +77,11 @@ def test_dod_stacks(dod_plan):
     assert sorted(st.stack_rotation for st in pl.stacks) == [0, 90]
     assert all(st.height / min(st.levels[0].plate.desc.size) <= 3.0 for st in pl.stacks)
     for st in pl.stacks:
-        assert st.height == pytest.approx(st.n * 4.2 + (st.n - 1) * 0.6)
+        assert st.height == pytest.approx(st.n * 4.2 + (st.n - 1) * 0.4)
         # PLA anchors in all 3 separator layers: each layer starts with the loaded filament,
         # {0} {0,1} {1,0} {0,1} {0} = 4 changes per interface (measured in Bambu Studio's G-code)
-        assert st.swaps == 4 * (st.n - 1)
-        assert all(lv.separator_layers == 3 for lv in st.levels[1:])
+        assert st.swaps == 2 * (st.n - 1)   # 2 anchored PETG layers: no extra changes
+        assert all(lv.separator_layers == 2 for lv in st.levels[1:])
         # bed plate upright (whole underside on the bed), every other plate flipped
         assert not st.levels[0].plate.flipped and all(lv.plate.flipped for lv in st.levels[1:])
         assert all(lv.props_pla is None and lv.props_petg is None for lv in st.levels)  # props = empty
@@ -90,7 +90,7 @@ def test_dod_stacks(dod_plan):
             assert lv.sep_z1 == pytest.approx(lv.plate.z0)
             assert lv.plate.z0 / 0.2 == pytest.approx(round(lv.plate.z0 / 0.2), abs=1e-9)
     bpl = pl.build_plates[0]
-    assert bpl.swaps == 68
+    assert bpl.swaps == 34
     # the bed has room beside the stacks: the prime tower stands there (prefer_tower_outside), not
     # in a cell column; >= bed_margin from the bed edge, past the stacks' brims
     t = bpl.tower
@@ -370,7 +370,7 @@ def test_aspect_splits_strip_on_same_build_plate():
     pl = plan_stacks(p, StackParams(sets=6, **OLD_LAYOUT))
     assert len(pl.build_plates) == 1
     assert sorted(st.n for st in pl.stacks) == [9, 9, 18]       # strip 18 -> 2 x 9 siblings
-    assert pl.build_plates[0].swaps == 68                       # tallest stack sets the swaps (anchored)
+    assert pl.build_plates[0].swaps == 34                       # tallest stack sets the swaps (anchored)
     for st in pl.stacks:
         assert st.height / min(st.levels[0].plate.desc.size) <= 3.0
     rep = check_plan(pl)
@@ -653,8 +653,8 @@ def test_dod_anchors(dod_plan, dod_report):
     assert by["anchors: every interface has PLA anchors"]["status"] == "PASS"
     assert by["anchors: each spans the separator band and stands on / under plate solid"]["status"] == "PASS"
     bp = {c["id"]: c for c in dod_report["build_plates"][0]["checks"]}
-    assert bp["B5"]["status"] == "PASS" and bp["B5"]["mixed_layers"] == 17 * 3
-    assert bp["B6"]["status"] == "PASS" and bp["B6"]["swaps"] == 68
+    assert bp["B5"]["status"] == "PASS" and bp["B5"]["mixed_layers"] == 17 * 2
+    assert bp["B6"]["status"] == "PASS" and bp["B6"]["swaps"] == 34
     # anchors are PLA in the "plates" part
     assert dod_plan.stacks[0].part("plates").volume() > sum(lv.plate.manifold.volume() for lv in dod_plan.stacks[0].levels)
 
@@ -718,7 +718,7 @@ def test_anchor_gcode_check(tmp_path):
     g = tmp_path / "a.gcode"
     g.write_text("\n".join(lines) + "\n")
     r = anchor_gcode_check(g, bpl, pl.stack_params)
-    assert r["ok"] and r["found"] == r["planned"] == 3 * len(lv.anchor_points)
+    assert r["ok"] and r["found"] == r["planned"] == 2 * len(lv.anchor_points)
     g.write_text("\n".join(l for l in lines if not l.startswith("; extruder_offset")) + "\n")
     r = anchor_gcode_check(g, bpl, pl.stack_params)    # without the offset the anchors are 2 mm off
     assert not r["ok"] and r["n_missing"] == r["planned"]

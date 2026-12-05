@@ -51,7 +51,7 @@ class StackParams:
     tip_slice: float | None = None      # None = auto (smallest s >= min_edge_land putting H on the grid)
     min_edge_land: float = 0.4
     separator_material: str = "petg"    # "petg" | "support_pla" (informational; filament 2)
-    separator_layers: int = 3           # Bambu PLA/PETG mutual-support wiki: 3 interface layers
+    separator_layers: int = 2           # 2 PETG layers: with anchors, 0 extra tool changes (3 cost +2 per interface); reviewed, see docs/stacking-design.md
     separator_layers_bridge: int = 3    # used where the separator bridges an open span
     separator_margin: float = 0.4
     # Breakaway PLA anchors (docs/stacking-design.md section 2a): PLA columns through every separator,
