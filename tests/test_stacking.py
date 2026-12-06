@@ -771,8 +771,17 @@ def test_corner_anchors_177_and_126():
     # 177 -> 126: the corners are the 126's (its west corners sit over the 177's interior)
     assert sorted({c[0] for c, _, _, _ in st.levels[3].anchor_corners}) == [72.5, 198.5]
     by = {c["check"]: c for c in check_plan(pl)["stacks"][0]["checks"]}
-    assert by[name]["status"] == "PASS" and by[name]["max_corner_distance_mm"] < 2.5
+    assert by[name]["status"] == "PASS" and by[name]["max_corner_distance_mm"] < 3.0   # pad centroids
     assert by[name]["n_corners_upper_unprintable"] == 0
+    # corner anchors grow into ~corner_pad_area pads (unpadded corners: the solid wedge), the rest
+    # stay 1.6 mm discs; every pad stays on solid PLA under and over it (check 14 PASS above)
+    from gridflock.stacking import anchor_disc
+    for lv in st.levels[1:]:
+        comps = lv.anchors.project().decompose()
+        for c, p_, _, _ in lv.anchor_corners:
+            pad = next(k for k in comps if area(k ^ anchor_disc(p_, 0.2)) > 0)
+            assert 4.3 <= area(pad) <= 4.8, (lv.index, c, area(pad))
+    assert by["anchors: each spans the separator band and stands on / under plate solid"]["status"] == "PASS"
     pl = plan_custom_stack(custom_pieces(params, spec), params, StackParams(corner_anchors=False), name="c")
     by = {c["check"]: c for c in check_plan(pl)["stacks"][0]["checks"]}
     assert by[name]["status"] == "FAIL" and by[name]["n_corners_upper_unprintable"] == 0

@@ -70,6 +70,11 @@ class StackParams:
     # pocket) takes a full 1.6 mm disc touching both outer walls, 1.13 mm from the corner.
     corner_anchors: bool = True
     corner_anchor_max: float = 6.0      # mm, anchor centre to the outline's corner point (check 14 FAIL beyond)
+    # corners are where plates lift: a strict corner anchor grows into a pad of about this much PLA
+    # (the 1.6 mm disc is 2.0 mm2): the solid under and over the separator around its site, out to
+    # at most corner_pad_max_radius (an unpadded corner's wedge: ~4.4 mm2 within 2.5 mm of the corner)
+    corner_pad_area: float = 4.5        # mm2; 0 = plain discs
+    corner_pad_max_radius: float = 3.0  # mm from the anchor centre
     overhang_angle: float = 47.0        # from vertical; threshold n.z < -sin(angle)
     max_bridge: float = 6.0
     max_cantilever: float = 2.0
@@ -1530,7 +1535,7 @@ def _build_plate(bi, members, local, cls_of, bp, sp, H_layers) -> "BuildPlate":
                 if not F.is_empty():
                     Fs = F
                     if sp.anchors:
-                        pts, dia, note, corners, dias = _interface_anchors(lo, pp, s_["T"][i - 1], s_["D"][i], F, sp)
+                        pts, dia, note, corners, dias, pads = _interface_anchors(lo, pp, s_["T"][i - 1], s_["D"][i], F, sp)
                         if note:
                             s_["warnings"].append(f"interface {i}: {note}")
                         lv.anchor_corners, lv.anchor_point_diameters = corners, dias
@@ -1546,7 +1551,7 @@ def _build_plate(bi, members, local, cls_of, bp, sp, H_layers) -> "BuildPlate":
                                 s_["warnings"].append(f"interface {i}: no anchor within {sp.corner_anchor_max:g} mm of "
                                                       f"corner(s) {[c for c in nc if c not in un]}")
                         if pts:
-                            discs = union2d([anchor_disc(q, dq) for q, dq in zip(pts, dias)])
+                            discs = union2d([anchor_disc(q, dq) for q, dq in zip(pts, dias)] + list(pads))
                             Fs = F - offset(discs, sp.anchor_clearance)
                             # a corner anchor partly outside F leaves PETG slivers between its disc
                             # and F's edge: they become part of the anchor (PLA) instead
@@ -1556,6 +1561,9 @@ def _build_plate(bi, members, local, cls_of, bp, sp, H_layers) -> "BuildPlate":
                                 Fs = Fs - union2d(sliv)
                                 if sp.anchor_clearance <= 0:
                                     discs = union2d([discs] + sliv)
+                            # hairline remnants (a pad's edge against a rounded outline): no column, no PETG
+                            discs = union2d([c for c in discs.decompose() if area(c) > 0.05])
+                            Fs = union2d([c for c in Fs.decompose() if area(c) > 0.01])
                             lv.anchor_points, lv.anchor_diameter = pts, dia
                             lv.anchors = mf.Manifold.extrude(discs, pp.z0 - lo.z1).translate((0, 0, lo.z1))
                         else:
@@ -1964,6 +1972,38 @@ def anchor_sites(solid: mf.CrossSection, F: mf.CrossSection, outline: mf.CrossSe
     return out
 
 
+def corner_pad(region: mf.CrossSection, p, d: float, sp: StackParams) -> mf.CrossSection | None:
+    """The PLA pad of a strict corner anchor at ``p``: ``region`` (solid under and over the separator,
+    inside F and the outline) within a radius of ``p`` chosen so the pad is about corner_pad_area
+    (at most corner_pad_max_radius), opened by PRINTABLE_WIDTH so it has no slivers, and joined to
+    the anchor's own disc. None when the disc alone is already that big."""
+    disc = anchor_disc(p, d)
+    if sp.corner_pad_area <= area(disc) + 1e-6 or sp.corner_pad_max_radius <= d / 2:
+        return None
+
+    def pad(rad):
+        c = mf.CrossSection.circle(rad, 48).translate((float(p[0]), float(p[1])))
+        g = printable_region(region ^ c)
+        if g.is_empty():
+            return disc
+        # only the part connected to the disc; no hairline remnants
+        keep = [k for k in g.decompose() if area(k) > 0.05 and area(k ^ offset(disc, 0.01)) > 1e-3]
+        out = union2d(keep + [disc])
+        return out.simplify(0.005)
+    lo_r, hi_r = d / 2, sp.corner_pad_max_radius
+    best = pad(hi_r)
+    if area(best) <= sp.corner_pad_area:
+        return best
+    for _ in range(12):
+        mid = (lo_r + hi_r) / 2
+        g = pad(mid)
+        if area(g) >= sp.corner_pad_area:
+            hi_r, best = mid, g
+        else:
+            lo_r = mid
+    return best
+
+
 def anchor_disc(p, d: float) -> mf.CrossSection:
     return mf.CrossSection.circle(d / 2, 24).translate((float(p[0]), float(p[1])))
 
@@ -2000,8 +2040,12 @@ def _interface_anchors(lo: "PlacedPlate", up: "PlacedPlate", T_lo, D_up, F, sp: 
                 dias[p] = d
         return cs, first, dias
 
+    region = solid ^ F ^ outline
+
     def result(pts, dia, note, cs, dias):
-        return (pts, dia, note, cs, [dias.get(q, dia) for q in pts])
+        pads = [corner_pad(region, p, dias.get(p, dia), sp) for _, p, rule, _ in cs
+                if p is not None and rule == "strict" and p in pts]
+        return (pts, dia, note, cs, [dias.get(q, dia) for q in pts], [q for q in pads if q is not None])
     corners, first, dias = corners_for(sp)
     res = result(anchor_sites(solid, F, outline, sp, first), sp.anchor_diameter, None, corners, dias)
     if not res[0]:

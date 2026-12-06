@@ -11,6 +11,7 @@ gridfinitylayouttool.com, 3dikeahacks.com); measure your own drawer before print
 import argparse
 import glob
 import json
+import os
 import sys
 import time
 import traceback
@@ -20,7 +21,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-ANCHOR_AREA_MAX = 60.0    # mm2 (30 anchors of 1.6 mm): more PLA than this just below a down face = inside a plate, not on anchors
+ANCHOR_AREA_MAX = 150.0   # mm2 (30 anchors of 1.6 mm + 4 corner pads of 4.5 mm2, with room): more PLA than this just below a down face = inside a plate, not on anchors
 
 DRAWERS = {
     "alex-5drawer": [296, 522],
@@ -103,10 +104,35 @@ def coverage(stl_dir, plan=None):
         on_anchor = np.zeros(len(o), dtype=bool)
         for qx, qy, qr in anchors.get(stack, []):
             on_anchor |= np.hypot(c[idx, 0] - qx, c[idx, 1] - qy) <= qr + 0.05
+        # ... or on a corner pad (an anchor grown into the corner's solid, not a disc), by the
+        # anchor footprint itself: PLA of the plates mesh in the separator band under each plate
+        # bottom z0. A down face in [z0 - 0.7, z0] within it is a plate bottom resting on the
+        # anchor (at z0) or the anchor's own bottom on the plate below (inside the band)
+        if anchors.get(stack):
+            from shapely import prepared
+            from shapely.geometry import Point
+            for z in z0s[z0s > P.bounds[0][2] + 1e-3]:
+                k = np.nonzero(~on_anchor & (c[idx, 2] <= z + 1e-3) & (c[idx, 2] >= z - 0.7))[0]
+                if not len(k):
+                    continue
+                sec = P.section((0, 0, 1), (0, 0, float(z) - 0.1))
+                if sec is None:
+                    continue
+                planar, to3 = sec.to_2D()
+                pp = [prepared.prep(pg.buffer(0.05)) for pg in planar.polygons_full]
+                if not pp:
+                    continue
+                q = np.c_[c[idx[k], :2], np.full(len(k), float(z) - 0.1), np.ones(len(k))] @ np.linalg.inv(to3).T
+                hit = np.array([any(g.contains(Point(x, y)) for g in pp) for x, y in q[:, :2]])
+                on_anchor[k[hit]] = True
         covered = ((sep_z > -np.inf) & (sep_z >= plate_z - 1e-6)) | on_anchor
         internal = ~covered & (plate_z >= own_z0 - 1e-6)
         bridges += int(internal.sum())
         worst += int((~covered & ~internal).sum())
+        if os.environ.get("DM_DEBUG"):
+            u = np.nonzero(~covered & ~internal)[0]
+            print(stack, "uncovered sample", np.round(c[idx[u[:15]]], 2).tolist(), "own_z0", np.round(own_z0[u[:15]], 2).tolist(),
+                  "plate_z", np.round(plate_z[u[:15]], 2).tolist(), file=sys.stderr)
     return worst, bridges
 
 
