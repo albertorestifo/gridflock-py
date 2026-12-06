@@ -14,8 +14,8 @@ import manifold3d as mf
 import numpy as np
 
 from .geometry import build_segment
-from .stacking import (OUTLINE_TOL, Stack, StackPlan, apply_m, plate_body, mesh_arrays, area, closing, count_swaps,
-                       face_regions, fill_holes,
+from .stacking import (OUTLINE_TOL, corner_rule_limits, corner_upper_printable, printable_region, Stack, StackPlan, apply_m, plate_body, mesh_arrays, area, closing, count_swaps,
+                       face_regions, fill_holes, outline_corners,
                        horizontal_faces, offset, union2d)
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
@@ -380,8 +380,35 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
     # ---- 14. anchors: PLA columns fused to solid PLA of both plates, at every interface
     if sp.anchors:
         missing, tiny, bad, counts = [], [], [], []
+        corner_miss, corner_tiny, corner_d, corner_unprintable = [], [], [], []
+        cmax = sp.corner_anchor_max
+        ocache = {}
         for i in range(1, len(levels)):
-            r = (levels[i].anchor_diameter or sp.anchor_diameter) / 2
+            # every outer corner of the outline both plates share has an anchor (a column of this
+            # interface's anchor body, checked below) within corner_anchor_max, from the meshes
+            lo_p, up_p = levels[i - 1].plate, levels[i].plate
+            okey = (lo_p.desc.key, lo_p.flipped, tuple(np.round(lo_p.matrix[:2, [0, 1, 3]], 6).ravel()),
+                    up_p.desc.key, up_p.flipped, tuple(np.round(up_p.matrix[:2, [0, 1, 3]], 6).ravel()))
+            if okey not in ocache:
+                ocache[okey] = outline_corners(fill_holes(plates[i - 1].project()) ^ fill_holes(plates[i].project()))
+            centres = []
+            if anchors[i] is not None:
+                for comp in anchors[i].decompose():
+                    cb = _bbox(comp)
+                    centres.append(((cb[0] + cb[3]) / 2, (cb[1] + cb[4]) / 2))
+            small_if = any(max(levels[k].plate.desc.size) < ANCHOR_SMALL_PIECE for k in (i - 1, i))
+            for (cx, cy) in ocache[okey]:
+                d = min((math.hypot(x - cx, y - cy) for x, y in centres), default=math.inf)
+                if d <= cmax + 1e-6:
+                    corner_d.append(d)
+                elif not corner_upper_printable(plates[i].slice(pbb[i][2] + lh / 2), (cx, cy), sp):
+                    # the upper plate prints nothing near this corner in its first layer (hollow
+                    # rounded drawer corner): no anchor can bond there. WARN, listed per corner
+                    corner_unprintable.append({"stack": st.name, "interface": i, "corner": [round(cx, 3), round(cy, 3)]})
+                else:
+                    (corner_tiny if small_if else corner_miss).append(
+                        {"interface": i, "corner": [round(cx, 3), round(cy, 3)],
+                         "nearest_anchor_mm": None if d == math.inf else round(d, 2)})
             an = anchors[i]
             counts.append(len(levels[i].anchor_points))
             if an is None:
@@ -394,18 +421,36 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
             lo_z1, up_z0 = pbb[i - 1][5], pbb[i][2]
             below = plates[i - 1].slice(lo_z1 - lh / 2)          # plate solid under the anchor
             above = plates[i].slice(up_z0 + lh / 2)              # plate solid over the anchor
+            above_p, below_p = printable_region(above), printable_region(below)   # what the slicer prints
             for comp in an.decompose():
                 cb = _bbox(comp)
                 foot = comp.slice((cb[2] + cb[5]) / 2)
                 a = area(foot)
                 c = [round((cb[0] + cb[3]) / 2, 3), round((cb[1] + cb[4]) / 2, 3)]
                 why = []
+                # planned diameter of this column (reduced corner anchors: 0.9 mm)
+                pts_i, dias_i = levels[i].anchor_points, levels[i].anchor_point_diameters
+                if pts_i and len(dias_i) == len(pts_i):
+                    j = min(range(len(pts_i)), key=lambda k: math.hypot(pts_i[k][0] - c[0], pts_i[k][1] - c[1]))
+                    r = dias_i[j] / 2
+                else:
+                    r = (levels[i].anchor_diameter or sp.anchor_diameter) / 2
                 if abs(cb[2] - lo_z1) > Z_TOL or abs(cb[5] - up_z0) > Z_TOL:
                     why.append(f"z {cb[2]:.3f}-{cb[5]:.3f} is not the separator band {lo_z1:.3f}-{up_z0:.3f}")
                 if a < 0.9 * math.pi * r * r:
                     why.append(f"footprint {a:.2f} mm2")
-                for name, sol in (("below", below), ("above", above)):
+                at_corner = any(math.hypot(c[0] - cx, c[1] - cy) <= cmax + 1e-6 for cx, cy in ocache[okey])
+                lim = corner_rule_limits(2 * r, sp)
+                for name, sol, sol_p in (("below", below, below_p), ("above", above, above_p)):
                     miss = area(foot - sol)
+                    # a corner anchor may stand partly under the upper plate's cell opening or beside
+                    # its rounded corner (stacking.CORNER_RULES): its top overlaps >= min_overlap
+                    if name == "above" and at_corner and area(foot ^ sol_p) >= lim["min_overlap"] - 1e-3:
+                        continue
+                    # ... and its foot may overhang the lower plate by <= overhang (>= min_on_lower on it)
+                    if (name == "below" and at_corner and area(foot ^ sol_p) >= lim["min_on_lower"] * a - 1e-3
+                            and area(foot - offset(sol, lim["overhang"] + 0.01)) < 1e-3):
+                        continue
                     if miss > 0.01 * a:
                         why.append(f"{miss:.2f} mm2 not on plate solid {name}")
                 if why:
@@ -413,6 +458,13 @@ def check_stack(st: Stack, plan: StackPlan) -> dict:
         rep.add(14, "anchors: every interface has PLA anchors", FAIL if missing else (WARN if tiny else PASS),
                 interfaces_without_anchors=missing[:20], small_piece_interfaces_without_anchors=tiny[:20], anchors_per_interface_min=min(counts) if counts else 0,
                 anchors_per_interface_max=max(counts) if counts else 0, total=sum(counts))
+        rep.add(14, "anchors: every outer corner of every interface has an anchor within corner_anchor_max",
+                FAIL if corner_miss else (WARN if (corner_tiny or corner_unprintable) else PASS),
+                corners=len(corner_d) + len(corner_miss) + len(corner_tiny) + len(corner_unprintable),
+                corners_upper_unprintable=corner_unprintable[:20], n_corners_upper_unprintable=len(corner_unprintable),
+                max_corner_distance_mm=round(max(corner_d), 3) if corner_d else None, corner_anchor_max=cmax,
+                corners_without_anchor=corner_miss[:10], n_corners_without_anchor=len(corner_miss),
+                small_piece_corners_without_anchor=corner_tiny[:10])
         rep.add(14, "anchors: each spans the separator band and stands on / under plate solid",
                 PASS if not bad else FAIL, bad=bad[:10], n_bad=len(bad), diameter=sp.anchor_diameter)
 

@@ -28,14 +28,14 @@
   },
   "stack": {},
   "custom_stack": {
-    "note": "What is left of 6 drawers of 480x504 after the first drawer's four 177x252 padded pieces and one 177x168 bed plate from the third print (the only usable plate of that print: plate 2 curled while floating on its PETG separator, plate 3 detached; hence the PLA anchors through every separator, StackParams.anchors). Re-split to 177 mm max (10 mm bed margin + brim, after the 252 mm prints lifted at the corners): columns 177 | 126 | 177, rows 168 | 168 | 168. The printed drawer's middle column uses the same rows.",
+    "note": "What is left of 6 drawers of 480x504 after the first drawer's four 177x252 padded pieces, one 177x168 bed plate from the third print (the only usable plate of that print: plate 2 curled while floating on its PETG separator, plate 3 detached; hence the PLA anchors through every separator, StackParams.anchors) and 2 more good 177x168 padded plates printed since (29 -> 27). Re-split to 177 mm max (bed margin + brim, after the 252 mm prints lifted at the corners): columns 177 | 126 | 177, rows 168 | 168 | 168. The printed drawer's middle column uses the same rows. Later plates still lifted at the corners: every outer corner of every interface now gets a corner anchor (corner_anchors, <= 6 mm).",
     "pieces": [
       {
         "segi": [
           0,
           0
         ],
-        "count": 29,
+        "count": 27,
         "connector": [
           false,
           true,

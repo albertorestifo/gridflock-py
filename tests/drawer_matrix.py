@@ -53,7 +53,10 @@ def coverage(stl_dir, plan=None):
         names &= {st["name"] for st in plan["stacks"]}
         for st in plan["stacks"]:
             dias = st.get("anchor_diameters") or [st.get("anchor_diameter") or 0.0] * len(st.get("anchor_points", []))
-            anchors[st["name"]] = [(q[0], q[1], d / 2) for pts, d in zip(st.get("anchor_points", []), dias) for q in pts]
+            per = st.get("anchor_point_diameters") or [[d] * len(pts) for pts, d in zip(st.get("anchor_points", []), dias)]
+            # per anchor (reduced corner anchors are 0.9 mm)
+            anchors[st["name"]] = [(q[0], q[1], dq / 2) for pts, ds in zip(st.get("anchor_points", []), per)
+                                   for q, dq in zip(pts, ds)]
     for stack in sorted(names):
         P = trimesh.load([f for f in fs if Path(f).name.startswith(stack) and "plates" in f][0])
         sep = [f for f in fs if Path(f).name.startswith(stack) and "separators" in f]

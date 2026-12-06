@@ -86,6 +86,40 @@ PLA and PETG do not bond, so a plate above the bed plate only rests on its separ
 - A bare 0.9 mm land never fits a 1.6 mm disc, and neither does an unpadded outline corner 1 mm inside the outline (0.45 mm edge lands). So an unpadded corner is held by the two T-junctions 42 mm along its edges, and a padded corner by a site about 2.4 mm in from both edges.
 - **Deviation from the brief:** the anchor clears the outline by `anchor_edge_clearance` = 1 mm, not 2 mm, because a T-junction offers at most 1.5 mm. DoD: 10 per interface (234.5 stack), 6 (45.5 strip); lattice the same; hollow 6 / 3; adhoc 10.
 
+**Corner anchors (2026-12-06).** Printed plates still lifted at the corners, and the sites above left the unpadded corners 42 mm from their nearest anchor (adhoc interface 1: none within 41.8 mm of (198.5, 44) and (198.5, 212)). Every outer corner of every interface now gets its own anchor (`corner_anchors`, `stacking.corner_anchor_sites`), at most `corner_anchor_max` (6 mm) from the corner point:
+- **Corners.** The corners of the bounding rectangle of the outline both plates share (`outline_corners`). On 126 on 177 those are the 126's corners; the 177's west corners have nothing above them. A rounded corner's point is the virtual sharp corner.
+- **Why the old rule missed them.** It was not the two-sided solid rule. An unpadded corner has a solid wedge between the two outer walls and the rounded cell pocket, on the crest as well as the underside. A full 1.6 mm disc touching both walls (centre 0.8 mm in from each, 1.13 mm from the corner) lies on solid PLA 2 layers deep on both sides at interface 1 (crest on crest), at interface ≥ 2 and at 177 → 126. The 1 mm `anchor_edge_clearance` pushed the centre to 1.8 mm in from each wall, where the disc reaches the pocket. Corner anchors use edge clearance 0 (`ANCHOR_TOL` 0.02 mm still applies).
+- **Strict rule first:** the feasible centre nearest the corner, with the disc inside `solid` and F. Adhoc and DoD (standard and lattice): every corner. Unpadded corners are 1.17 mm away; padded corners, rounded on the drawer side, are 2.48 mm away.
+- **Fallback rules** (`CORNER_RULES`), in order, where strict finds nothing within 6 mm. A grid search (0.1 mm) around the corner picks the nearest site with `good_overlap` within 3 mm, else the nearest site that qualifies.
+  - **relaxed:** full 1.6 mm. At least 90 % of the foot is on the lower plate's solid (2 layers deep) and at most 0.3 mm past it. The top overlaps the upper plate's solid by ≥ 0.5 mm² (≥ 1.0 mm² preferred). It is used:
+    - on hollow plates, where the upper crest's corner wedge is about 0.05 mm too tight;
+    - where a flipped plate with a rounded drawer corner lies on a flipped plate with wide underside lands.
+  - **reduced:** 0.9 mm, one wall loop. At least 45 % of the foot is on the lower solid and at most 0.5 mm past it (over the cell pocket's 45° wall). The top overlaps the upper solid by ≥ 0.3 mm².
+    - It is used at interface 1, crest on crest, where both plates have a rounded drawer corner (X1 504 × 252, 210 × 420 drawers, A2L half cells). The only solid there is the 0.45 mm crest land on both sides.
+    - It is weak: about 0.3–0.4 mm² of bond, roughly 6–12 N to snap.
+    - An external corner tab would be the alternative there; it is not built. **[verify by printing]**
+  - Both fallback rules keep the disc inside the outline of the two plates (their union), so the stack footprint never grows. An earlier version let anchors stick 0.2 mm past a rounded corner, and kallax lattice/hollow then failed B1 at 4.8 < 5.0 mm.
+  - Both rules measure the solids as the slicer prints them: `printable_region`, an opening by 0.2 mm, so parts narrower than 0.4 mm do not count. An earlier 'thin' rule counted a hollow plate's 0.25 mm crest land. The G-code bond gate then found 0.0 mm of PLA over those anchors, so the rule was removed.
+  - **Hollow plates' rounded drawer corners have no corner anchor.** Their crest land is 0.25 mm wide (hollow `tip_slice`), and Bambu does not print it. The upper plate's nearest printable first-layer solid is about 38 mm from the corner (alex 5-drawer hollow, stack 84 × 210, corner (95, 20.5)). No anchor can bond there.
+    - Check 14 and the G-code corner gate WARN instead of FAIL only for such corners. The test is `corner_upper_printable`: nothing printable in the upper plate's first layer within 6 mm. Each is listed by stack, interface and corner (`corners_upper_unprintable`, `warn_upper_unprintable`), and a plan warning names them.
+    - Every other missing corner is a FAIL. Standard, lattice, adhoc and test plates never take this path (`test_corner_gate_never_warns_on_printable_plates`).
+    - **Follow-up if those corners lift:** an external corner tab or post, a PLA lug outside the outline fused to both outer walls. It needs the footprint / packing / brim plumbing of the dropped corner posts.
+  - The rest of a fallback anchor's top ends as a nub under the upper plate's cell opening or beside its rounded corner. The separator is cut around the whole disc. PETG slivers under 0.5 mm² left between a disc and the separator's edge become part of the anchor (`ANCHOR_SLIVER`), so the separator has no unsupported crumbs.
+  - Check 14 accepts the matching partial overlap above and overhang below only for anchors within 6 mm of a corner, using the limits of the rule their diameter belongs to (`corner_rule_limits`).
+- **Order.** Corner anchors go first, so the 10 mm merge drops the edge and land sites near them, never the corner anchor. The smaller-diameter fallbacks still apply to the whole interface on tiny pieces.
+- **External corner tabs** (a PLA lug outside the outline) were not needed and are not built. Every corner of every job has an internal site.
+- **Counts per interface:**
+  - adhoc: 12 (177 → 177) and 14 (177 → 126, 126 → 126)
+  - test-2layer-anchors: 12
+  - DoD: 12 and 8; lattice the same
+  - hollow: 8 and 5
+  - Corner rules: adhoc, test-2layer-anchors, DoD and lattice are all strict; DoD hollow mixes strict and relaxed.
+- **Gates:**
+  - Check 14 "every outer corner of every interface has an anchor within corner_anchor_max" works from the meshes. On bba01d7's anchors it FAILs: 128 of 184 adhoc corners have none, nearest 41.81 mm.
+  - G-code (`job.anchor_gcode_check["corners"]`) does not use the anchor list. At every corner, in every separator layer, it needs ≥ 2 mm of T0 extrusion within 6 mm of the corner point, inside the outline rectangle. Its centroid gives the printed distance. On the bba01d7 G-code: 256 of 368 probes missing. After the fix: 352 / 352, max 2.49 mm.
+  - Bond (`["bond"]`): under each anchor's first layer, ≥ 1.0 mm of T0 within its radius in the plate's top layer. Over its last layer, ≥ 0.5 mm in the upper plate's first layer. Both thresholds scale with the diameter below 1.6 mm. Adhoc: min 5.39 / 4.64 mm.
+  - The corner probe needs 1.27 mm of T0 (`CORNER_MIN_T0_MM`): one loop of a 0.9 mm anchor measured 1.57–1.66 mm.
+
 **Sliced** (DoD, Bambu Studio 02.09 CLI):
 - The anchor prints as an outer and an inner wall loop in each separator layer.
 - The plate below keeps its top surface under the anchor and the plate above its bottom surface over it, so the anchor bonds to skin on both sides.
@@ -178,7 +212,7 @@ export 3MF object: parts {plates: fil 1, separator: fil 2, props: fil 1 if any}
 5. Separator support: `erode(F − T, max_bridge/2)` empty; every component of `F` overlaps `T` by ≥ 2 mm²; cantilever ≤ `max_cantilever`; **outline**: `F − offset(fill_holes(closing(T', 0.5)), 0.05)` and `D_if − …` empty (FAIL), where `T'` is the lower plate top plus the PLA prop tops, holes are the lower plate's cell openings (bridged, covered by the erosion), the 0.5 mm closing bridges the 0.6 mm prop clearance channel, and 0.05 mm (1/8 of a line width) absorbs facet differences of the r 4 corner arcs and float noise.
 6. Every plate, separator and prop z-face lies on `k·lh` (±1e-6); `flh` multiple of `lh` (W). Hollow: roof left after slice ≥ 2·lh.
 7. Separator z-ranges are disjoint from all plate z-ranges (PETG-only layers); no PETG at z = 0.
-7a. Anchors (check 14): every interface has some. Each one spans exactly the separator band, and its footprint lies on plate solid both below and above. vol(anchor ∩ separator, plates) = 0. Mixed layers (B5) are exactly the anchored separator layers, and the swaps (B6) follow `count_swaps`. G-code: every planned anchor has ≥ 2 mm of T0 extrusion within its radius in each separator layer (`job.anchor_gcode_check`, extruder offset added back).
+7a. Anchors (check 14): every interface has some. Each one spans exactly the separator band, and its footprint lies on plate solid both below and above. vol(anchor ∩ separator, plates) = 0. Mixed layers (B5) are exactly the anchored separator layers, and the swaps (B6) follow `count_swaps`. Every outer corner of every interface outline has an anchor within `corner_anchor_max` (6 mm). G-code: every planned anchor has ≥ 2 mm of T0 extrusion within its radius in each separator layer (`job.anchor_gcode_check`, extruder offset added back); at every corner and separator layer ≥ 2 mm of T0 within 6 mm of the corner, inside the outline; and each anchor bonds: T0 under its first layer (≥ 1 mm) and over its last (≥ 0.5 mm).
 8. Bed plate: contact area ≥ `min_bed_contact` (W).
 9. Height ≤ 256; footprint incl. props within bed minus `bed_margin`.
 10. Free column: `proj(everything) ∩ keepout = ∅`; inscribed square ≥ tower + 2·clearance; chosen cell exists on every level.
@@ -206,6 +240,8 @@ export 3MF object: parts {plates: fil 1, separator: fil 2, props: fil 1 if any}
 | `anchor_spacing` | 120 | mm along an edge |
 | `anchor_edge_clearance` | 1.0 | 0–1.5 |
 | `anchor_clearance` | 0 | 0–0.3 |
+| `corner_anchors` | true | bool |
+| `corner_anchor_max` | 6.0 | mm, anchor centre to corner |
 | `overhang_angle` | 47 | 45–60 |
 | `max_bridge` | 6.0 | 0–8 |
 | `max_cantilever` | 2.0 | 0–4 |
@@ -215,4 +251,4 @@ export 3MF object: parts {plates: fil 1, separator: fil 2, props: fil 1 if any}
 | `tower_cell` | `auto` | auto, [ix, iy] |
 | `tower_near` | `rear_left` | 4 corners, `center` |
 | `tower_clearance` | 1.5 | 0.5–4 |
-| `bed_size` / `bed_margin` / `max_height` | 256x256 / 0.25 / 256 | - |
+| `bed_size` / `bed_margin` / `max_height` | 256x256 / `brim_width` + 1 (6) / 256 | - |

@@ -64,6 +64,12 @@ class StackParams:
     anchor_spacing: float = 120.0       # edges longer than this get intermediate anchors
     anchor_edge_clearance: float = 1.0  # anchor edge to the plate outline (edge T-junctions allow <= 1.5)
     anchor_clearance: float = 0.0       # extra gap cut around the anchor out of the PETG separator
+    # corner anchors: every outer corner of the interface outline (both plates there) gets an anchor
+    # within corner_anchor_max of the corner point, placed first so the spacing merge never drops it.
+    # Edge clearance 0 there: an unpadded corner's solid wedge (outline corner to the rounded cell
+    # pocket) takes a full 1.6 mm disc touching both outer walls, 1.13 mm from the corner.
+    corner_anchors: bool = True
+    corner_anchor_max: float = 6.0      # mm, anchor centre to the outline's corner point (check 14 FAIL beyond)
     overhang_angle: float = 47.0        # from vertical; threshold n.z < -sin(angle)
     max_bridge: float = 6.0
     max_cantilever: float = 2.0
@@ -93,9 +99,10 @@ class StackParams:
     # StackParams.for_printer(id, ...) (or "printer" in from_dict) for another printer
     printer: str = "p2s"
     bed_size: tuple = (256.0, 256.0)
-    # Kept free along every bed edge. Real prints (adhoc 480x504, P2S) with plates 2 mm from the edge
-    # lifted at the corners; the margin also leaves room for the brim (brim_width) on the bed plate.
-    bed_margin: float = 10.0
+    # Kept free along every bed edge: the brim (brim_width) plus BRIM_GAP, so the brim stays 1 mm off
+    # the edge (None = brim_width + BRIM_GAP: 6 mm with the 5 mm brim). Real prints (adhoc 480x504,
+    # P2S) with plates 2 mm from the edge and no brim lifted at the corners.
+    bed_margin: float | None = None
     brim_width: float = 5.0             # outer-only brim on each stack's first layer (0 = no brim)
     max_height: float = 256.0
     keepouts: tuple = ()                # bed rects (x0, y0, x1, y1) no stack / prime tower may touch
@@ -133,6 +140,10 @@ class StackParams:
               "tower_min_depth": tower_rule_for(pr.id)}
         kw.update({k: _tuple(v) if isinstance(v, list) else v for k, v in overrides.items()})
         return cls(**kw)
+
+    def __post_init__(self):
+        if self.bed_margin is None:
+            object.__setattr__(self, "bed_margin", (self.brim_width if self.brim_width > 0 else 0.0) + BRIM_GAP)
 
     def to_dict(self) -> dict:
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -208,6 +219,8 @@ class Level:
     anchors: mf.Manifold | None = None          # PLA anchor columns in the separator under this plate
     anchor_points: list = field(default_factory=list)   # bed xy of each anchor centre
     anchor_diameter: float = 0.0                # as built (smaller than StackParams' only on tiny pieces)
+    anchor_corners: list = field(default_factory=list)  # [(outline corner xy, its anchor xy or None, rule, diameter)]
+    anchor_point_diameters: list = field(default_factory=list)  # per anchor_points entry (reduced corner anchors: 0.9)
     info: dict = field(default_factory=dict)    # per-interface numbers (areas, warnings)
 
 
@@ -331,6 +344,11 @@ class StackPlan:
                 "anchor_diameter": self.stack_params.anchor_diameter if self.stack_params.anchors else None,
                 "anchor_diameters": [lv.anchor_diameter for lv in st.levels[1:]],
                 "anchor_points": [[[round(v, 3) for v in q] for q in lv.anchor_points] for lv in st.levels[1:]],
+                # per interface: [outline corner, its corner anchor (None: none within corner_anchor_max), distance, rule, diameter]
+                "corner_anchors": [[[list(c), None if p is None else list(p),
+                                     None if p is None else round(math.hypot(p[0] - c[0], p[1] - c[1]), 3), rule, dq]
+                                    for c, p, rule, dq in lv.anchor_corners] for lv in st.levels[1:]],
+                "anchor_point_diameters": [list(lv.anchor_point_diameters) for lv in st.levels[1:]],
                 "grams": {k: round(v, 2) for k, v in st.grams.items()},
                 "volumes_mm3": {k: round(v, 1) for k, v in st.volumes.items()},
                 "tower": None if t is None else {
@@ -1512,14 +1530,34 @@ def _build_plate(bi, members, local, cls_of, bp, sp, H_layers) -> "BuildPlate":
                 if not F.is_empty():
                     Fs = F
                     if sp.anchors:
-                        pts, dia, note = _interface_anchors(lo, pp, s_["T"][i - 1], s_["D"][i], F, sp)
+                        pts, dia, note, corners, dias = _interface_anchors(lo, pp, s_["T"][i - 1], s_["D"][i], F, sp)
                         if note:
                             s_["warnings"].append(f"interface {i}: {note}")
+                        lv.anchor_corners, lv.anchor_point_diameters = corners, dias
+                        nc = [c for c, p, _, _ in corners if p is None]
+                        if nc:
+                            up_first = pp.manifold.slice(pp.z0 + sp.layer_height / 2)
+                            un = [c for c in nc if not corner_upper_printable(up_first, c, sp)]
+                            if un:
+                                s_["warnings"].append(f"interface {i}: corner(s) {un} unanchored: the upper plate "
+                                                      f"prints nothing within {sp.corner_anchor_max:g} mm in its first "
+                                                      "layer (crest land < 0.4 mm)")
+                            if len(un) < len(nc):
+                                s_["warnings"].append(f"interface {i}: no anchor within {sp.corner_anchor_max:g} mm of "
+                                                      f"corner(s) {[c for c in nc if c not in un]}")
                         if pts:
-                            discs = union2d([anchor_disc(q, dia) for q in pts])
+                            discs = union2d([anchor_disc(q, dq) for q, dq in zip(pts, dias)])
+                            Fs = F - offset(discs, sp.anchor_clearance)
+                            # a corner anchor partly outside F leaves PETG slivers between its disc
+                            # and F's edge: they become part of the anchor (PLA) instead
+                            sliv = [c for c in Fs.decompose()
+                                    if area(c) < ANCHOR_SLIVER and area(offset(c, 0.05) ^ discs) > 0]
+                            if sliv:
+                                Fs = Fs - union2d(sliv)
+                                if sp.anchor_clearance <= 0:
+                                    discs = union2d([discs] + sliv)
                             lv.anchor_points, lv.anchor_diameter = pts, dia
                             lv.anchors = mf.Manifold.extrude(discs, pp.z0 - lo.z1).translate((0, 0, lo.z1))
-                            Fs = F - offset(discs, sp.anchor_clearance)
                         else:
                             s_["warnings"].append(f"interface {i}: no anchor site (no solid PLA under and over "
                                                   f"the separator {sp.anchor_diameter:g} mm wide)")
@@ -1692,6 +1730,7 @@ def _min_feature(F, clip, sp, w_open=0.4, w_min=0.84, min_area=4.0, merge_dist=2
 # ============================================================================ anchors
 ANCHOR_TOL = 0.02        # mm: the anchor disc stays this far inside the solid / separator regions
 ANCHOR_MIN_SEP = 10.0    # mm: two picked sites closer than this are one anchor
+ANCHOR_SLIVER = 0.5      # mm2: separator pieces this small left beside an anchor join the anchor
 _ANCHOR_CACHE: dict = {}
 
 
@@ -1707,18 +1746,178 @@ def _to_shapely(cs: mf.CrossSection):
     return g.difference(unary_union(holes)) if holes else g
 
 
+def anchor_solids(lo: mf.Manifold, up: mf.Manifold, lo_top: mf.CrossSection, up_bottom: mf.CrossSection,
+                  lh: float) -> tuple:
+    """(lower, upper): the lower plate's top face solid for at least 2 layers down, and the upper
+    plate's bottom face solid for at least 2 layers up (hollow / lattice plates: not a thin skin over a void)."""
+    z1, z0 = lo.bounding_box()[5], up.bounding_box()[2]
+    return lo_top ^ lo.slice(z1 - 2 * lh + 1e-3), up_bottom ^ up.slice(z0 + 2 * lh - 1e-3)
+
+
 def anchor_solid(lo: mf.Manifold, up: mf.Manifold, lo_top: mf.CrossSection, up_bottom: mf.CrossSection,
                  lh: float) -> mf.CrossSection:
     """Where an anchor may stand: the lower plate's top face under the upper plate's bottom face,
-    solid for at least 2 layers into each plate (hollow / lattice plates: not a thin skin over a void)."""
-    z1, z0 = lo.bounding_box()[5], up.bounding_box()[2]
-    return lo_top ^ up_bottom ^ lo.slice(z1 - 2 * lh + 1e-3) ^ up.slice(z0 + 2 * lh - 1e-3)
+    solid for at least 2 layers into each plate (anchor_solids)."""
+    a, b = anchor_solids(lo, up, lo_top, up_bottom, lh)
+    return a ^ b
 
 
-def anchor_sites(solid: mf.CrossSection, F: mf.CrossSection, outline: mf.CrossSection, sp: StackParams) -> list:
+def outline_corners(outline: mf.CrossSection) -> list:
+    """The outer corner points of an interface outline (both plates there): the corners of its
+    bounding rectangle (plates are rectangles; a rounded corner's point is the virtual sharp corner)."""
+    if outline.is_empty():
+        return []
+    x0, y0, x1, y1 = outline.bounds()
+    return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+
+CORNER_NEAR = 3.0          # mm: a relaxed site with good_overlap this close beats a nearer weaker one
+# Corner rules after the strict one, tried in order (stacking.corner_anchor_sites):
+#   relaxed: full diameter; >= 90 % of the foot on the lower plate's solid, <= 0.3 mm past it; top
+#            overlaps the upper plate's solid >= 0.5 mm2 (hollow plates; a rounded upper corner over
+#            a flipped plate's wide underside)
+#   reduced: 0.9 mm (one wall loop); >= 45 % on the lower solid, <= 0.5 mm past it (over the cell
+#            pocket's 45 deg wall); top overlap >= 0.3 mm2.
+#            Interface 1, crest on crest, where both plates have a rounded drawer corner: there is
+#            only the 0.45 mm crest land, so the column straddles it (weak: ~0.4 mm2 of bond).
+CORNER_RULES = (
+    {"rule": "relaxed", "dia": None, "min_on_lower": 0.9, "overhang": 0.3, "min_overlap": 0.5, "good_overlap": 1.0},
+    {"rule": "reduced", "dia": 0.9, "min_on_lower": 0.45, "overhang": 0.5, "min_overlap": 0.3, "good_overlap": 0.3},
+)
+CORNER_MIN_OVERLAP = min(r_["min_overlap"] for r_ in CORNER_RULES)
+# Every fallback disc stays inside the outline of the two plates (their union: the stack footprint
+# never grows), and the solids it is measured against count only where the slicer prints them:
+# printable_region (opening by PRINTABLE_WIDTH / 2: a hollow plate's 0.25 mm crest land vanishes,
+# a 0.45 mm land stays).
+PRINTABLE_WIDTH = 0.4
+
+
+def printable_region(cs: mf.CrossSection, width: float = PRINTABLE_WIDTH) -> mf.CrossSection:
+    """``cs`` without the parts narrower than ``width`` (a morphological opening)."""
+    return offset(offset(cs, -width / 2), width / 2)
+
+
+def corner_upper_printable(up_first: mf.CrossSection, corner, sp: StackParams) -> bool:
+    """Does the upper plate print anything in its first layer (``up_first``: its slice half a layer
+    up) within corner_anchor_max of ``corner``? When not (hollow plates' rounded drawer corners:
+    only the 0.25 mm crest land, which the slicer drops, nearest printable land ~38 mm away) no
+    anchor can bond there: check 14 and the G-code corner gate WARN instead of FAIL, per corner."""
+    cx, cy = corner
+    m = sp.corner_anchor_max
+    box_ = mf.CrossSection.square((2 * m, 2 * m)).translate((cx - m, cy - m))
+    reg = printable_region(up_first ^ box_)
+    if reg.is_empty():
+        return False
+    from shapely.geometry import Point
+    g = _to_shapely(reg)
+    return (not g.is_empty) and g.distance(Point(cx, cy)) <= m
+
+
+def corner_rule_limits(dia: float, sp: StackParams) -> dict:
+    """The loosest corner rule a corner anchor of diameter ``dia`` may have been placed by (check 14)."""
+    for r_ in reversed(CORNER_RULES):
+        if abs((r_["dia"] or sp.anchor_diameter) - dia) < 1e-6:
+            return r_
+    return CORNER_RULES[0]
+
+
+def corner_anchor_sites(solid: mf.CrossSection, F: mf.CrossSection, outline: mf.CrossSection,
+                        sp: StackParams, lo_solid: mf.CrossSection | None = None,
+                        up_solid: mf.CrossSection | None = None, union_outline: mf.CrossSection | None = None) -> list:
+    """[(corner, anchor centre or None, rule, diameter)] for every outer corner of ``outline``.
+
+    Strict rule first: the feasible centre nearest to the corner point with the disc inside
+    ``solid`` (both plates) and F as for anchor_sites, edge clearance 0. Where that is farther than
+    corner_anchor_max, the CORNER_RULES in order: the disc stands on the lower plate's solid
+    (``lo_solid``; at least min_on_lower of the foot, at most ``overhang`` past it, inside ``union_outline``, the
+    outline of both plates), and its top overlaps the upper plate's solid
+    (``up_solid``) by >= min_overlap mm2. The rest of the top ends as a nub under the upper plate's
+    cell opening or beside its rounded outline corner; the separator is cut around the whole disc.
+    Per rule: the nearest site with >= good_overlap within CORNER_NEAR, else the nearest.
+    None when no rule has a site within corner_anchor_max."""
+    from shapely import prepared
+    from shapely.geometry import Point
+    from shapely.ops import nearest_points
+    r = sp.anchor_diameter / 2
+    C = offset(solid, -(r + ANCHOR_TOL)) ^ offset(F, -(r + ANCHOR_TOL)) ^ offset(outline, -(r + ANCHOR_TOL))
+    Cg = _to_shapely(C) if not C.is_empty() else None
+    if Cg is not None and not Cg.is_empty:
+        Cin = Cg.buffer(-0.005)
+        Cg = Cin if not Cin.is_empty else Cg
+    geo = {}
+    out = []
+    for (cx, cy) in outline_corners(outline):
+        p, rule, dia = None, None, sp.anchor_diameter
+        if Cg is not None and not Cg.is_empty:
+            q = nearest_points(Cg, Point(cx, cy))[0]
+            p = (round(float(q.x), 4), round(float(q.y), 4))
+            if math.hypot(p[0] - cx, p[1] - cy) > sp.corner_anchor_max or not Cg.buffer(1e-3).contains(Point(p)):
+                p = None
+            else:
+                rule = "strict"
+        for R in (CORNER_RULES if lo_solid is not None and up_solid is not None else ()):
+            if p is not None:
+                break
+            d_ = min(R["dia"] or sp.anchor_diameter, sp.anchor_diameter)
+            rr = d_ / 2
+            k = (d_, R["overhang"])
+            if k not in geo:
+                L = offset(offset(lo_solid, R["overhang"]), -(rr + ANCHOR_TOL))
+                if union_outline is not None:   # (0.005 mm: the footprint does not grow)
+                    L = L ^ offset(union_outline, -(rr + 0.005))
+                geo[k] = _to_shapely(L) if not L.is_empty() else None
+            if "Ug" not in geo:
+                geo["Ug"], geo["Sg"] = _to_shapely(printable_region(up_solid)), _to_shapely(printable_region(lo_solid))
+            Lg = geo[k]
+            if Lg is None or Lg.is_empty:
+                continue
+            zone = Point(cx, cy).buffer(sp.corner_anchor_max)
+            Lz = Lg.intersection(zone).buffer(-0.005)
+            if Lz.is_empty:
+                continue
+            # the solids clipped to the corner's zone: every disc test below stays local
+            zone2 = Point(cx, cy).buffer(sp.corner_anchor_max + 2.0)
+            Sz, Uz = geo["Sg"].intersection(zone2), geo["Ug"].intersection(zone2)
+            Lp = prepared.prep(Lz)
+            # candidate centres: a grid over the feasible region's bounds, finer when it is a sliver
+            # (a 0.9 mm disc between a rounded outline corner and the cell pocket: ~0.1 mm2)
+            step = 0.1 if Lz.area > 1.0 else 0.02
+            bx0, by0, bx1, by1 = Lz.bounds
+            cands = []
+            for ix in range(int(math.floor(bx0 / step)), int(math.ceil(bx1 / step)) + 1):
+                for iy in range(int(math.floor(by0 / step)), int(math.ceil(by1 / step)) + 1):
+                    x, y = ix * step, iy * step
+                    d = math.hypot(x - cx, y - cy)
+                    if d <= sp.corner_anchor_max and Lp.contains(Point(x, y)):
+                        cands.append((d, x, y))
+            cands.sort()
+            best = None
+            a_disc = math.pi * rr * rr
+            for d, x, y in cands:
+                if best is not None and d > CORNER_NEAR:
+                    break
+                disc = Point(x, y).buffer(rr, 24)
+                if disc.intersection(Sz).area < R["min_on_lower"] * a_disc:
+                    continue
+                ov = disc.intersection(Uz).area
+                if ov >= R["good_overlap"] and d <= CORNER_NEAR:
+                    best = (x, y)
+                    break
+                if ov >= R["min_overlap"] and best is None:
+                    best = (x, y)
+            if best is not None:
+                p, rule, dia = (round(best[0], 4), round(best[1], 4)), R["rule"], d_
+        out.append(((round(cx, 4), round(cy, 4)), p, rule, dia if p is not None else None))
+    return out
+
+
+def anchor_sites(solid: mf.CrossSection, F: mf.CrossSection, outline: mf.CrossSection, sp: StackParams,
+                 first: list | None = None) -> list:
     """Anchor centres (bed xy) for one interface.
 
-    Feasible centres C: the anchor disc lies inside ``solid`` (anchor_solid), inside the separator
+    ``first``: sites placed before any other (the corner anchors, corner_anchor_sites); the spacing
+    merge below never drops them. Feasible centres C: the anchor disc lies inside ``solid``
+    (anchor_solid), inside the separator
     footprint F and anchor_edge_clearance inside the plate outline. Targets: for every outline corner,
     the feasible point nearest to it along each of its two edges (a padded side has a site right at
     the corner; an unpadded edge only at the T-junctions of the crest lands, 42 mm along), plus
@@ -1726,13 +1925,14 @@ def anchor_sites(solid: mf.CrossSection, F: mf.CrossSection, outline: mf.CrossSe
     from shapely.geometry import Point, box
     from shapely.ops import nearest_points
     r = sp.anchor_diameter / 2
+    out = list(first or [])
     C = (offset(solid, -(r + ANCHOR_TOL)) ^ offset(F, -(r + ANCHOR_TOL))
          ^ offset(outline, -(r + sp.anchor_edge_clearance)))
     if C.is_empty() or area(C) < 1e-6:
-        return []
+        return out
     Cg = _to_shapely(C)
     if Cg.is_empty:
-        return []
+        return out
     # search a hair inside C: a nearest point on C's boundary, rounded, could fall outside it
     Cin = Cg.buffer(-0.005)
     Cg = Cin if not Cin.is_empty else Cg
@@ -1751,7 +1951,6 @@ def anchor_sites(solid: mf.CrossSection, F: mf.CrossSection, outline: mf.CrossSe
         for j in range(1, k):
             t = j / k
             targets.append(((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])), edges[name]))
-    out = []
     for (tx, ty), reg in targets:
         g = Cg.intersection(reg)
         if g.is_empty:
@@ -1775,7 +1974,8 @@ ANCHOR_FALLBACKS = ((0.0, None), (0.0, 1.2), (0.0, 0.9))
 
 
 def _interface_anchors(lo: "PlacedPlate", up: "PlacedPlate", T_lo, D_up, F, sp: StackParams) -> tuple:
-    """(anchor centres, diameter, fallback note) of one interface, cached per (pieces, xy placement):
+    """(anchor centres, diameter, fallback note, corner_anchor_sites(...), per-anchor diameters) of one interface,
+    cached per (pieces, xy placement): corner anchors first (corner_anchor_sites).
     every interface of a stack of identical pieces has the same sites. Without a site at
     anchor_edge_clearance / anchor_diameter, ANCHOR_FALLBACKS are tried (and reported)."""
     key = (lo.desc.key, lo.flipped, tuple(np.round(lo.matrix[:2, [0, 1, 3]], 6).ravel()),
@@ -1783,16 +1983,36 @@ def _interface_anchors(lo: "PlacedPlate", up: "PlacedPlate", T_lo, D_up, F, sp: 
            round(lo.z1 - lo.z0, 6), sp, round(area(F), 4))
     if key in _ANCHOR_CACHE:
         return _ANCHOR_CACHE[key]
-    solid = anchor_solid(lo.manifold, up.manifold, T_lo, D_up, sp.layer_height)
+    lo_s, up_s = anchor_solids(lo.manifold, up.manifold, T_lo, D_up, sp.layer_height)
+    solid = lo_s ^ up_s
     outline = fill_holes(lo.manifold.project()) ^ fill_holes(up.manifold.project())
-    res = (anchor_sites(solid, F, outline, sp), sp.anchor_diameter, None)
+
+    both_out = fill_holes(lo.manifold.project()) + fill_holes(up.manifold.project())
+
+    def corners_for(sp_):
+        if not sp.corner_anchors:
+            return [], [], {}
+        cs = corner_anchor_sites(solid, F, outline, sp_, lo_s, up_s, both_out)
+        first, dias = [], {}
+        for _, p, _r, d in cs:
+            if p is not None and all(math.hypot(p[0] - o[0], p[1] - o[1]) > 1e-6 for o in first):
+                first.append(p)
+                dias[p] = d
+        return cs, first, dias
+
+    def result(pts, dia, note, cs, dias):
+        return (pts, dia, note, cs, [dias.get(q, dia) for q in pts])
+    corners, first, dias = corners_for(sp)
+    res = result(anchor_sites(solid, F, outline, sp, first), sp.anchor_diameter, None, corners, dias)
     if not res[0]:
         for clr, dia in ANCHOR_FALLBACKS:
             dia = sp.anchor_diameter if dia is None else min(dia, sp.anchor_diameter)
-            pts = anchor_sites(solid, F, outline, replace(sp, anchor_edge_clearance=clr, anchor_diameter=dia))
+            sp2 = replace(sp, anchor_edge_clearance=clr, anchor_diameter=dia)
+            c2, f2, d2 = corners_for(sp2)
+            pts = anchor_sites(solid, F, outline, sp2, f2)
             if pts:
-                res = (pts, dia, f"no {sp.anchor_diameter:g} mm site {sp.anchor_edge_clearance:g} mm inside the "
-                                 f"outline: {len(pts)} anchors of {dia:g} mm at the plate edge")
+                res = result(pts, dia, f"no {sp.anchor_diameter:g} mm site {sp.anchor_edge_clearance:g} mm inside the "
+                                       f"outline: {len(pts)} anchors of {dia:g} mm at the plate edge", c2, d2)
                 break
     if len(_ANCHOR_CACHE) > 512:
         _ANCHOR_CACHE.clear()

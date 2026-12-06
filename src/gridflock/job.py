@@ -557,25 +557,73 @@ def interface_support(path, tol: float = INTERFACE_TOL, top: int = 5) -> dict:
 
 ANCHOR_MIN_T0_MM = 2.0   # mm of T0 extrusion centreline within an anchor's radius per separator layer
                          # (measured: 4.76 mm, outer + inner wall loop of a 1.6 mm anchor)
+ANCHOR_BOND_BELOW_MM = 1.0   # mm of T0 within the anchor radius in the plate layer under its first layer
+ANCHOR_BOND_ABOVE_MM = 0.5   # ... and in the upper plate's first layer over its top layer (at least partly)
+                             # (both for a 1.6 mm anchor; scaled with the diameter below that)
+CORNER_MIN_T0_MM = min(ANCHOR_MIN_T0_MM, 0.45 * math.pi * 0.9)  # 1.27 mm: a 0.9 mm corner anchor's one loop
+                                                                 # (measured 1.57-1.66 mm, printer matrix X1 / A1 mini)
+
+
+def interface_corner_points(st, sp=None) -> dict:
+    """{interface index: outline corners} of a stack: the corners of the bounding rectangle of the
+    outline both plates share (stacking.outline_corners), from the placed meshes, not the anchors.
+    With ``sp``: {index: [(corner, upper plate printable near it: stacking.corner_upper_printable)]}."""
+    from .stacking import corner_upper_printable, fill_holes, outline_corners
+    out, cache = {}, {}
+    for lv in st.levels[1:]:
+        lo, up = st.levels[lv.index - 1].plate, lv.plate
+        key = (lo.desc.key, lo.flipped, tuple(np.round(lo.matrix[:2, [0, 1, 3]], 6).ravel()),
+               up.desc.key, up.flipped, tuple(np.round(up.matrix[:2, [0, 1, 3]], 6).ravel()))
+        if key not in cache:
+            cs = outline_corners(fill_holes(lo.manifold.project()) ^ fill_holes(up.manifold.project()))
+            if sp is not None:
+                first = up.manifold.slice(up.z0 + sp.layer_height / 2)
+                cs = [(c, corner_upper_printable(first, c, sp)) for c in cs]
+            cache[key] = cs
+        out[lv.index] = cache[key]
+    return out
 
 
 def anchor_gcode_check(path, bpl, sp) -> dict:
-    """Every planned anchor is printed: in each of its separator layers, at least ANCHOR_MIN_T0_MM of T0
-    (PLA) extrusion lies within the anchor radius of its planned centre (bed coordinates; the G-code
-    is shifted back by the machine's extruder_offset). Matched by position, not by feature name."""
-    want = {}   # rounded z -> [(x, y, r)]
+    """Anchors in the G-code (bed coordinates; the G-code is shifted back by the machine's
+    extruder_offset), matched by position, not by feature name:
+    - every planned anchor is printed: in each of its separator layers, at least ANCHOR_MIN_T0_MM of
+      T0 (PLA) extrusion lies within the anchor radius of its planned centre;
+    - corners (independent of the plan's anchor list): at every outer corner of every interface
+      outline (interface_corner_points), each separator layer has T0 extrusion (>= CORNER_MIN_T0_MM)
+      within corner_anchor_max of the corner point, inside the outline's rectangle; its centroid is
+      the printed corner anchor, whose distance to the corner is reported;
+    - bond: under each planned anchor's first layer, ANCHOR_BOND_BELOW_MM of T0 within its radius in
+      the plate's top layer, and over its last layer ANCHOR_BOND_ABOVE_MM in the upper plate's first."""
     lh = sp.layer_height
-    n_planned = 0
+    cmax = getattr(sp, "corner_anchor_max", 6.0)
+    want = {}      # z -> [(x, y, r)] anchors
+    below, above = {}, {}   # z -> [(x, y, r)] bond probes
+    cwant = {}     # z -> [(cx, cy, (x0, y0, x1, y1), tag)] corner probes
+    n_planned = n_corner = 0
     for st in bpl.stacks:
+        corners = interface_corner_points(st, sp)   # gated even when corner_anchors is off
         for lv in st.levels[1:]:
-            if not lv.anchor_points:
-                continue
             k0 = int(round(lv.sep_z0 / lh))
             k1 = int(round(lv.sep_z1 / lh))
+            cs = corners.get(lv.index, [])
+            if cs and k1 > k0:
+                xs, ys = [c[0] for c, _ in cs], [c[1] for c, _ in cs]
+                rect = (min(xs), min(ys), max(xs), max(ys))
+                for k in range(k0 + 1, k1 + 1):
+                    for c, printable in cs:
+                        cwant.setdefault(round(k * lh, 3), []).append((c[0], c[1], rect, (st.name, lv.index, printable)))
+                        n_corner += 1
+            if not lv.anchor_points:
+                continue
+            d0 = lv.anchor_diameter or sp.anchor_diameter
+            ds = lv.anchor_point_diameters if len(lv.anchor_point_diameters) == len(lv.anchor_points) else []
+            pr = [(x, y, (ds[j] if ds else d0) / 2) for j, (x, y) in enumerate(lv.anchor_points)]
             for k in range(k0 + 1, k1 + 1):
-                r_ = (lv.anchor_diameter or sp.anchor_diameter) / 2
-                want.setdefault(round(k * lh, 3), []).extend((x, y, r_) for x, y in lv.anchor_points)
-                n_planned += len(lv.anchor_points)
+                want.setdefault(round(k * lh, 3), []).extend(pr)
+                n_planned += len(pr)
+            below.setdefault(round(k0 * lh, 3), []).extend(pr)
+            above.setdefault(round((k1 + 1) * lh, 3), []).extend(pr)
     off = (0.0, 0.0)
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -583,10 +631,14 @@ def anchor_gcode_check(path, bpl, sp) -> dict:
                 off = tuple(float(v) for v in line.split("=", 1)[1].split(",")[0].strip().lower().split("x"))
                 break
     found, missing, worst = 0, [], math.inf
+    cfound, cmissing, cdist, cwarn = 0, [], [], []
+    bond_bad, bond_min = [], [math.inf, math.inf]
+    n_bond = sum(len(v) for v in below.values()) + sum(len(v) for v in above.values())
     seen = set()
+    zs = set(want) | set(cwant) | set(below) | set(above)
     for z, segs in _layers(path):
         zk = round(z, 3)
-        if zk not in want or zk in seen:
+        if zk not in zs or zk in seen:
             continue
         seen.add(zk)
         t0 = [s for s in segs if s[0] == 0]
@@ -594,18 +646,62 @@ def anchor_gcode_check(path, bpl, sp) -> dict:
             idx, px, py, L, n = _sample(t0, 0.05)
             px, py = px + off[0], py + off[1]
             step = L[idx] / np.maximum(n[idx] - 1, 1)
-        for (x, y, r) in want[zk]:
-            mm = float(step[(px - x) ** 2 + (py - y) ** 2 <= r * r].sum()) if t0 else 0.0
+
+        def mm_in(x, y, r):
+            return float(step[(px - x) ** 2 + (py - y) ** 2 <= r * r].sum()) if t0 else 0.0
+        for (x, y, r) in want.get(zk, []):
+            mm = mm_in(x, y, r)
             worst = min(worst, mm)
-            # a 0.9 mm fallback anchor is one wall loop, about 1.6 mm of centreline
-            if mm >= min(ANCHOR_MIN_T0_MM, 0.6 * math.pi * 2 * r):
+            # a 0.9 mm anchor is one wall loop, 1.57-1.66 mm of centreline measured
+            if mm >= min(ANCHOR_MIN_T0_MM, 0.45 * math.pi * 2 * r):
                 found += 1
             else:
                 missing.append([zk, round(x, 2), round(y, 2), round(mm, 2)])
+        for (cx, cy, rect, tag) in cwant.get(zk, []):
+            if t0:
+                m = (((px - cx) ** 2 + (py - cy) ** 2 <= cmax * cmax) & (px >= rect[0]) & (px <= rect[2])
+                     & (py >= rect[1]) & (py <= rect[3]))
+                mm = float(step[m].sum())
+            else:
+                mm = 0.0
+            if mm >= CORNER_MIN_T0_MM:
+                w = step[m]
+                d = math.hypot(float((px[m] * w).sum() / w.sum()) - cx, float((py[m] * w).sum() / w.sum()) - cy)
+                cdist.append(d)
+                cfound += 1
+            elif not tag[2]:
+                # the upper plate prints nothing within corner_anchor_max of this corner in its
+                # first layer: no anchor can bond there (check 14 WARN), listed, not failed
+                cwarn.append([zk, tag[0], tag[1], round(cx, 2), round(cy, 2), round(mm, 2)])
+            else:
+                cmissing.append([zk, tag[0], tag[1], round(cx, 2), round(cy, 2), round(mm, 2)])
+        for j, (probes, need) in enumerate(((below, ANCHOR_BOND_BELOW_MM), (above, ANCHOR_BOND_ABOVE_MM))):
+            for (x, y, r) in probes.get(zk, []):
+                mm = mm_in(x, y, r)
+                bond_min[j] = min(bond_min[j], mm)
+                if mm < need * min(1.0, r / 0.8):
+                    bond_bad.append(["below" if j == 0 else "above", zk, round(x, 2), round(y, 2), round(mm, 2)])
     missing += [[z, round(p[0], 2), round(p[1], 2), 0.0] for z in sorted(set(want) - seen) for p in want[z]]
+    for z in sorted(set(cwant) - seen):
+        for c in cwant[z]:
+            (cmissing if c[3][2] else cwarn).append([z, c[3][0], c[3][1], round(c[0], 2), round(c[1], 2), 0.0])
+    bond_bad += [["below", z, round(p[0], 2), round(p[1], 2), 0.0] for z in sorted(set(below) - seen) for p in below[z]]
+    bond_bad += [["above", z, round(p[0], 2), round(p[1], 2), 0.0] for z in sorted(set(above) - seen) for p in above[z]]
+    corners_ok = len(cmissing) == 0 and cfound + len(cwarn) == n_corner and all(d <= cmax for d in cdist)
     return {"planned": n_planned, "found": found, "missing": missing[:10], "n_missing": len(missing),
             "min_t0_mm": None if worst == math.inf else round(worst, 2), "min_required_mm": ANCHOR_MIN_T0_MM,
-            "ok": len(missing) == 0 and found == n_planned}
+            "corners": {"probes": n_corner, "found": cfound, "n_missing": len(cmissing), "missing": cmissing[:10],
+                        "max_corner_distance_mm": round(max(cdist), 3) if cdist else None,
+                        "corner_anchor_max_mm": cmax, "ok": corners_ok,
+                        # WARN: corners whose upper plate prints nothing near them (no bond possible)
+                        "n_warn_upper_unprintable": len(cwarn),
+                        "warn_upper_unprintable": sorted({(w[1], w[2], w[3], w[4]) for w in cwarn})[:40]},
+            "bond": {"probes": n_bond, "n_bad": len(bond_bad), "bad": bond_bad[:10],
+                     "min_below_mm": None if bond_min[0] == math.inf else round(bond_min[0], 2),
+                     "min_above_mm": None if bond_min[1] == math.inf else round(bond_min[1], 2),
+                     "required_below_mm": ANCHOR_BOND_BELOW_MM, "required_above_mm": ANCHOR_BOND_ABOVE_MM,
+                     "ok": len(bond_bad) == 0},
+            "ok": len(missing) == 0 and found == n_planned and corners_ok and len(bond_bad) == 0}
 
 
 def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None, expect_brim=True) -> dict:
@@ -667,10 +763,11 @@ def verify_slice(plan: StackPlan, threemf, outdir, cli=BAMBU_CLI, tower_xy=None,
         eb = a["extrusion_bbox"]
         W, D = sp_.bed_size
         on_bed = eb[0] >= -1e-3 and eb[1] >= -1e-3 and eb[2] <= W + 1e-3 and eb[3] <= D + 1e-3
-        # every printed (non-"Custom": purge line, wipes) extrusion keeps bed_margin - brim_width - 1
-        # mm from the bed edge (corner lift on plates 2 mm from the edge); 0 when that is negative
+        # every printed (non-"Custom": purge line, wipes) extrusion keeps bed_margin - brim_width - 0.5
+        # mm from the bed edge: the brim's outer line, BRIM_GAP (1 mm) inside the edge by plan, may
+        # reach 0.5 mm further (line width, slicer rounding); 0 when that is negative
         edge_gap = float(min(eb[0], eb[1], W - eb[2], D - eb[3]))
-        edge_min = max(0.0, sp_.bed_margin - sp_.brim_width - 1.0)
+        edge_min = max(0.0, sp_.bed_margin - (sp_.brim_width if expect_brim else 0.0) - 0.5)
         # brim: first layer only, PLA only (filament 1 = T0), never in the tower's keep-out
         first_z = min(a["obj_tools"]) if a["obj_tools"] else None
         brim_bad = sorted({f"z{z:g} T{tl}" for (z, tl) in a["brim_layers"] if z != first_z or tl != 0})

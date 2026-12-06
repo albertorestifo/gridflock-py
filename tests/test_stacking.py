@@ -130,13 +130,13 @@ def test_pack_stacks():
     with pytest.raises(ValueError):
         pack_stacks([(300, 10, True, 1)], sp)
     with pytest.raises(ValueError):
-        pack_stacks([(240, 10, True, 1)], sp)   # wider than 256 - 2 x bed_margin
+        pack_stacks([(246, 10, True, 1)], sp)   # wider than 256 - 2 x bed_margin (6 = brim + 1)
 
 
 def test_pack_stacks_brim_gap_never_costs_a_build_plate():
     sp = StackParams()
-    # 180 + 11 + 48 > 236: brims kept apart this needs two build plates, so stack_spacing (5) is used
-    b = pack_stacks([(234.5, 180, True, 18), (168, 48, False, 18)], sp)
+    # 186 + 11 + 48 > 244: brims kept apart this needs two build plates, so stack_spacing (5) is used
+    b = pack_stacks([(234.5, 186, True, 18), (168, 48, False, 18)], sp)
     assert len(b) == 1 and b[0]["gap"] == pytest.approx(sp.stack_spacing)
     b = pack_stacks([(234.5, 170, True, 18), (168, 48, False, 18)], sp)
     assert len(b) == 1 and b[0]["gap"] == pytest.approx(sp.stack_gap)
@@ -645,13 +645,15 @@ def test_dod_anchors(dod_plan, dod_report):
             sl = lv.separator.slice((lv.sep_z0 + lv.sep_z1) / 2)
             for q in lv.anchor_points:
                 assert area(sl ^ anchor_disc(q, 1.4)) < 1e-6
-            # one anchor within 60 mm of every outline corner (unpadded: edge T-junctions 42 mm along)
+            # a corner anchor within 3 mm of every outline corner (unpadded corners: 1.17 mm, the
+            # solid wedge between the outer walls and the rounded cell pocket; padded: 2.48 mm)
             for cx in (bb[0], bb[2]):
                 for cy in (bb[1], bb[3]):
-                    assert min(np.hypot(q[0] - cx, q[1] - cy) for q in lv.anchor_points) < 60
+                    assert min(np.hypot(q[0] - cx, q[1] - cy) for q in lv.anchor_points) < 3
     by = {c["check"]: c for s in dod_report["stacks"] for c in s["checks"]}
     assert by["anchors: every interface has PLA anchors"]["status"] == "PASS"
     assert by["anchors: each spans the separator band and stands on / under plate solid"]["status"] == "PASS"
+    assert by["anchors: every outer corner of every interface has an anchor within corner_anchor_max"]["status"] == "PASS"
     bp = {c["id"]: c for c in dod_report["build_plates"][0]["checks"]}
     assert bp["B5"]["status"] == "PASS" and bp["B5"]["mixed_layers"] == 17 * 2
     assert bp["B6"]["status"] == "PASS" and bp["B6"]["swaps"] == 34
@@ -666,9 +668,13 @@ def test_anchors_padded_corner_site():
     out = st.levels[1].plate.manifold.project().bounds()
     pts = st.levels[1].anchor_points
     assert any(abs(q[0] - out[2]) < 3 and abs(q[1] - out[1]) < 3 for q in pts)
-    # anchor edge >= anchor_edge_clearance from the outline
+    # anchor edge >= anchor_edge_clearance from the outline; corner anchors (listed first) may touch it
+    nc = sum(1 for _, p_, _, _ in st.levels[1].anchor_corners if p_ is not None)
+    assert nc == 4 and pts[:nc] == [p_ for _, p_, _, _ in st.levels[1].anchor_corners]
     r = pl.stack_params.anchor_diameter / 2 + pl.stack_params.anchor_edge_clearance
-    assert all(out[0] + r - 1e-3 <= q[0] <= out[2] - r + 1e-3 for q in pts)
+    assert all(out[0] + r - 1e-3 <= q[0] <= out[2] - r + 1e-3 for q in pts[nc:])
+    r0 = pl.stack_params.anchor_diameter / 2
+    assert all(out[0] + r0 - 1e-3 <= q[0] <= out[2] - r0 + 1e-3 for q in pts[:nc])
 
 
 def test_anchors_off_restores_petg_only_layers():
@@ -708,20 +714,76 @@ def test_anchor_gcode_check(tmp_path):
     pl = plan_stacks(Params.from_dict(SMALL), StackParams(sets=2))
     bpl = pl.build_plates[0]
     lv = bpl.stacks[0].levels[1]
-    lines = ["; extruder_offset = 0x2"]
-    for k in range(int(round(lv.sep_z0 / 0.2)) + 1, int(round(lv.sep_z1 / 0.2)) + 1):
-        lines += [f"; Z_HEIGHT: {k * 0.2:.1f}", "T1", "; FEATURE: Sparse infill", "G1 X0 Y0", "G1 X5 Y0 E1", "T0",
-                  "; FEATURE: Outer wall"]
-        for (x, y) in lv.anchor_points:   # G-code coordinates = bed - extruder_offset
-            lines += [f"G1 X{x - 0.6:.3f} Y{y - 2:.3f}", f"G1 X{x + 0.6:.3f} Y{y - 2:.3f} E0.1",
-                      f"G1 X{x + 0.6:.3f} Y{y - 2 + 0.01:.3f} E0.1", f"G1 X{x - 0.6:.3f} Y{y - 2 + 0.01:.3f} E0.1"]
-    g = tmp_path / "a.gcode"
-    g.write_text("\n".join(lines) + "\n")
-    r = anchor_gcode_check(g, bpl, pl.stack_params)
-    assert r["ok"] and r["found"] == r["planned"] == 2 * len(lv.anchor_points)
-    g.write_text("\n".join(l for l in lines if not l.startswith("; extruder_offset")) + "\n")
-    r = anchor_gcode_check(g, bpl, pl.stack_params)    # without the offset the anchors are 2 mm off
+    corner_pts = [p_ for _, p_, _, _ in lv.anchor_corners]
+    assert len(corner_pts) == 4 and all(corner_pts)
+    k0, k1 = int(round(lv.sep_z0 / 0.2)), int(round(lv.sep_z1 / 0.2))
+
+    def gcode(pts_sep, pts_bond, offset_line=True):
+        lines = ["; extruder_offset = 0x2"] if offset_line else []
+        for k in range(k0, k1 + 2):   # plate top layer, separator layers, upper plate's first layer
+            sep = k0 < k <= k1
+            lines += [f"; Z_HEIGHT: {k * 0.2:.1f}", "T1", "; FEATURE: Sparse infill", "G1 X0 Y0", "G1 X5 Y0 E1",
+                      "T0", "; FEATURE: Outer wall"]
+            for (x, y) in (pts_sep if sep else pts_bond):   # G-code coordinates = bed - extruder_offset
+                lines += [f"G1 X{x - 0.6:.3f} Y{y - 2:.3f}", f"G1 X{x + 0.6:.3f} Y{y - 2:.3f} E0.1",
+                          f"G1 X{x + 0.6:.3f} Y{y - 2 + 0.01:.3f} E0.1", f"G1 X{x - 0.6:.3f} Y{y - 2 + 0.01:.3f} E0.1"]
+        g = tmp_path / "a.gcode"
+        g.write_text("\n".join(lines) + "\n")
+        return anchor_gcode_check(g, bpl, pl.stack_params)
+    pts = lv.anchor_points
+    r = gcode(pts, pts)
+    assert r["ok"] and r["found"] == r["planned"] == 2 * len(pts)
+    assert r["corners"]["ok"] and r["corners"]["found"] == r["corners"]["probes"] == 2 * 4
+    assert r["corners"]["max_corner_distance_mm"] < 3 and r["bond"]["ok"] and r["bond"]["probes"] == 2 * len(pts)
+    r = gcode(pts, pts, offset_line=False)    # without the offset the anchors are 2 mm off
     assert not r["ok"] and r["n_missing"] == r["planned"]
+    # the corner gate reads the G-code, not the plan: corner anchors not printed -> FAIL at each corner
+    r = gcode(pts[4:], pts)
+    assert not r["corners"]["ok"] and r["corners"]["n_missing"] == 2 * 4 and not r["ok"]
+    # an anchor printed on nothing (no PLA in the plate's top layer / upper plate's first layer)
+    r = gcode(pts, pts[1:])
+    assert not r["bond"]["ok"] and r["bond"]["n_bad"] == 2 and not r["ok"]
+
+
+def test_corner_anchors_177_and_126():
+    # the adhoc 480 x 504 pieces: 177 x 168 padded (west corners rounded) under 126 x 168. Every outer
+    # corner of every interface gets an anchor <= 3 mm from the corner point, placed first (never
+    # merged away); with corner_anchors off (the bba01d7 sites) check 14 FAILs: the east corners'
+    # nearest anchor is 41.8 mm away
+    from gridflock.job import custom_pieces
+    params = Params.from_dict({**BASE, "plate_size": [480, 504], "bed_size": [256, 256], "segment_strategy": "max",
+                               "segment_bed_margin": 20, "segment_plan_x": [4, 3, 4], "segment_plan_y": [4, 4, 4],
+                               "remove_bottom_lip": True})
+    spec = {"pieces": [{"segi": [0, 0], "count": 3, "connector": [False, True, False, False]},
+                       {"segi": [1, 1], "count": 2}]}
+    from gridflock.stacking import plan_custom_stack
+    name = "anchors: every outer corner of every interface has an anchor within corner_anchor_max"
+    pl = plan_custom_stack(custom_pieces(params, spec), params, StackParams(), name="c")
+    st = pl.stacks[0]
+    assert [lv.plate.desc.size for lv in st.levels] == [(177, 168)] * 3 + [(126, 168)] * 2
+    for lv in st.levels[1:]:
+        assert len(lv.anchor_corners) == 4
+        for c, p_, rule, dq in lv.anchor_corners:
+            assert p_ is not None and rule == "strict" and dq == 1.6 and np.hypot(p_[0] - c[0], p_[1] - c[1]) < 2.5
+            assert p_ in lv.anchor_points
+    from gridflock.job import interface_corner_points
+    assert all(ok for cs in interface_corner_points(st, pl.stack_params).values() for _, ok in cs)
+    # 177 -> 126: the corners are the 126's (its west corners sit over the 177's interior)
+    assert sorted({c[0] for c, _, _, _ in st.levels[3].anchor_corners}) == [72.5, 198.5]
+    by = {c["check"]: c for c in check_plan(pl)["stacks"][0]["checks"]}
+    assert by[name]["status"] == "PASS" and by[name]["max_corner_distance_mm"] < 2.5
+    assert by[name]["n_corners_upper_unprintable"] == 0
+    pl = plan_custom_stack(custom_pieces(params, spec), params, StackParams(corner_anchors=False), name="c")
+    by = {c["check"]: c for c in check_plan(pl)["stacks"][0]["checks"]}
+    assert by[name]["status"] == "FAIL" and by[name]["n_corners_upper_unprintable"] == 0
+    assert by[name]["corners_without_anchor"][0] == {"interface": 1, "corner": [198.5, 44.0], "nearest_anchor_mm": 41.81}
+
+
+def test_bed_margin_follows_brim():
+    assert StackParams().bed_margin == 6.0                       # 5 mm brim + 1 mm
+    assert StackParams(brim_width=3.0).bed_margin == 4.0
+    assert StackParams(bed_margin=10.0).bed_margin == 10.0      # explicit wins
+    assert StackParams.from_dict({"brim_width": 0.0}).bed_margin == 1.0
 
 
 def test_anchor_fallback_on_partial_cell_piece():
@@ -732,15 +794,76 @@ def test_anchor_fallback_on_partial_cell_piece():
     pl = plan_stacks(p, StackParams.for_printer("a2l", sets=3))
     st = next(s for s in pl.stacks if s.levels[0].plate.desc.size == (21.5, 21.5))
     assert all(lv.anchor_points for lv in st.levels[1:])
-    assert any("at the plate edge" in w for w in st.warnings)
+    # the corner anchors (edge clearance 0, corner_anchor_sites) now find sites in the corner
+    # wedges, so the edge fallback is not needed; a rounded corner gets a relaxed / reduced one
+    assert not any("at the plate edge" in w for w in st.warnings)
+    assert all(p_ is not None for lv in st.levels[1:] for _, p_, _, _ in lv.anchor_corners)
+    assert {r for lv in st.levels[1:] for _, _, r, _ in lv.anchor_corners} >= {"strict"}
     assert check_plan(pl)["overall"] == "PASS"
-    # a centred half cell (0.25 mm padding: 0.7 mm lands) fits no anchor at all: a named warning
-    # and check 14 WARN on such a small piece, never a silent drop
-    pl = plan_stacks(Params.from_dict({**BASE, "plate_size": [21.5, 21.5], "bed_size": [256, 256],
-                                       "segment_strategy": "max"}), StackParams(sets=3))
+    # a centred half cell (0.25 mm padding: 0.7 mm lands): the corner rules give it 4 corner anchors
+    # (0.9 mm "reduced" ones crest on crest at interface 1, relaxed 1.6 mm ones above)
+    p_half = Params.from_dict({**BASE, "plate_size": [21.5, 21.5], "bed_size": [256, 256], "segment_strategy": "max"})
+    pl = plan_stacks(p_half, StackParams(sets=3))
+    st = pl.stacks[0]
+    assert all(len(lv.anchor_points) == 4 for lv in st.levels[1:])
+    assert {r for _, _, r, _ in st.levels[1].anchor_corners} == {"reduced"}
+    assert st.levels[1].anchor_point_diameters == [0.9] * 4
+    assert check_plan(pl)["overall"] == "PASS"
+    # without corner anchors it fits none at all: a named warning and check 14 WARN on such a small
+    # piece, never a silent drop
+    pl = plan_stacks(p_half, StackParams(sets=3, corner_anchors=False))
     st = pl.stacks[0]
     assert any("no anchor site" in w for w in st.warnings)
     rep = check_plan(pl)
     by = {c["check"]: c for c in rep["stacks"][0]["checks"]}
     assert by["anchors: every interface has PLA anchors"]["status"] == "WARN"
     assert rep["overall"] == "PASS"
+
+
+CORNER_CHECK = "anchors: every outer corner of every interface has an anchor within corner_anchor_max"
+
+
+def _corner_item(pl, name=None):
+    rep = check_plan(pl)
+    return [c for s in rep["stacks"] if name in (None, s["name"]) for c in s["checks"] if c["check"] == CORNER_CHECK]
+
+
+def test_corner_warn_only_where_upper_plate_prints_nothing():
+    # hollow plates' rounded drawer corners: the crest land is 0.25 mm (tip_slice), the slicer drops
+    # it, the nearest printable land of the upper plate is ~38 mm away. Those corners (and only
+    # those) WARN, listed by stack / interface / corner
+    from gridflock.stacking import corner_upper_printable
+    pl = plan_stacks(Params.from_dict({**BASE, "plate_size": [296, 522], "bed_size": [256, 256],
+                                       "segment_strategy": "max", "hollow": True}), StackParams(sets=1))
+    items = _corner_item(pl)
+    warn = [c for c in items if c["status"] == "WARN"]
+    assert warn and all(c["status"] in ("PASS", "WARN") for c in items)
+    w = warn[0]
+    assert w["n_corners_upper_unprintable"] >= 1 and w["n_corners_without_anchor"] == 0
+    e = w["corners_upper_unprintable"][0]
+    assert set(e) == {"stack", "interface", "corner"}
+    st = next(s for s in pl.stacks if s.name == e["stack"])
+    lv = st.levels[e["interface"]]
+    first = lv.plate.manifold.slice(lv.plate.z0 + pl.stack_params.layer_height / 2)
+    assert not corner_upper_printable(first, tuple(e["corner"]), pl.stack_params)
+    assert any("unanchored" in m for m in st.warnings)
+
+
+@pytest.mark.parametrize("extra", [{"plate_size": [210, 420]}, {"plate_size": [296, 430], "lightweight_style": 1}])
+def test_corner_gate_never_warns_on_printable_plates(extra):
+    # standard and lattice plates print their 0.45 mm crest land: every corner has a printable upper
+    # plate, so a missing corner anchor is a FAIL, never the WARN above
+    import dataclasses
+    from gridflock.job import interface_corner_points
+    pl = plan_stacks(Params.from_dict({**BASE, "bed_size": [256, 256], "segment_strategy": "max", **extra}),
+                     StackParams(sets=2))
+    for st in pl.stacks:
+        assert all(ok for cs in interface_corner_points(st, pl.stack_params).values() for _, ok in cs)
+    items = _corner_item(pl)
+    assert all(c["status"] == "PASS" and c["n_corners_upper_unprintable"] == 0 for c in items)
+    # drop the corner anchors: FAIL (not WARN)
+    pl2 = plan_stacks(Params.from_dict({**BASE, "bed_size": [256, 256], "segment_strategy": "max", **extra}),
+                      StackParams(sets=2, corner_anchors=False))
+    items = _corner_item(pl2)
+    assert any(c["status"] == "FAIL" for c in items)
+    assert all(c["n_corners_upper_unprintable"] == 0 for c in items)
