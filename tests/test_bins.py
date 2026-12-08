@@ -38,7 +38,8 @@ def test_floor_is_flat(base):
 
 
 def test_ribbed_base_is_lighter():
-    s = B.BinSpec(2, 2, 4, True, True)
+    s = B.BinSpec(2, 2, 4, True, True, base="ribbed")
+    assert B.BinSpec().base == "solid"      # default: hollow feet lifted off the bed
     assert B.build_bin(s).volume() < 0.7 * B.build_bin(B.BinSpec(2, 2, 4, True, True, base="solid")).volume()
 
 

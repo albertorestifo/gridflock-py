@@ -27,9 +27,10 @@ from fastapi.responses import JSONResponse, Response
 from . import bins as B
 from .printers import get_printer
 
-# grams per cm3 of bin mesh volume, from Bambu Studio slices of ribbed bins with BIN_SETTINGS
-# (1x1x3 8.4 g / 10.0 cm3, 2x2x4 26.0 g / 28.1 cm3): walls and floor print solid, the feet are shells
-GRAMS_PER_CM3 = 0.9
+# grams per cm3 of bin mesh volume, from Bambu Studio slices (P2S, label + scoop, BIN_SETTINGS):
+# solid feet (the default, 10 % infill) 1x1x3 9.74 g / 15.85 cm3, 2x2x4 31.74 g / 51.55 cm3;
+# ribbed feet 1x1x3 8.4 g / 10.0 cm3, 2x2x4 26.0 g / 28.1 cm3 (shells, printed solid)
+GRAMS_PER_CM3_BY_BASE = {"solid": 0.615, "ribbed": 0.9}
 
 FIELDS = [
     {"name": "w", "label": "Width", "type": "int", "unit": "cells", "min": 1, "max": B.MAX_CELLS, "default": 2,
@@ -170,7 +171,7 @@ def contract(e: Entry) -> dict:
         "build_plates": plates,
         "totals": {"bins": e.cfg["count"], "pieces": len(bp.pieces) * e.cfg["count"],
                    "clips": len(bp.clips) * e.cfg["count"], "build_plates": bp.n_plates,
-                   "grams": round(one_bin / 1000 * GRAMS_PER_CM3 * e.cfg["count"])},
+                   "grams": round(one_bin / 1000 * GRAMS_PER_CM3_BY_BASE[s.base] * e.cfg["count"])},
         "printer": pr.to_json(),
         "bed": {"size": list(pr.bed_size), "keepouts": [list(r) for r in pr.keepouts()], "height": pr.max_height},
         "filename": f"{stem(e.cfg)}.3mf",

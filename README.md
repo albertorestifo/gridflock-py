@@ -111,7 +111,7 @@ X1 and P1 G-code is shifted by their `extruder_offset` (0, 2 mm). The G-code che
 
 The web page has a second section, **Bins** (`src/gridflock/bins.py`, API in `bin_api.py`). It makes lightweight Gridfinity bins:
 
-- **Flat floor, hollow feet.** The 1 mm floor sits at z 5.75. Each foot under it is a 1 mm shell that follows the Gridfinity profile. The shell is open on the bed side and has a rib cross, so the slicer bridges each quadrant (longest bridge line 26 mm) instead of the whole foot. Sliced on a P2S with label and scoop, the result is 8.4 g against 9.7 g for solid feet (1×1×3) and 26.0 g against 31.7 g (2×2×4).
+- **Flat floor, solid feet.** The 1 mm floor sits at z 5.75, and the feet under it are solid (slicer infill), so the whole foot touches the bed. Sliced on a P2S with label and scoop: 9.7 g (1×1×3) and 31.7 g (2×2×4). `BinSpec(base="ribbed")` makes each foot a 1 mm shell with a rib cross, open on the bed side (8.4 g and 26.0 g), but printed ribbed bins lifted off the bed, so it is no longer the default.
 - **Options.**
   - Height is set in 7 mm units, or with **Fit my drawer**: U = floor((clear height − 1.5) / 7). Bins stand on the drawer floor, because the plates have no floor under the pockets.
   - Label shelf for 12 mm label-maker tape: horizontal, along the back, readable from above, with a 45° underside.

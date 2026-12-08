@@ -12,9 +12,11 @@ Design (numbers from kennetek/gridfinity-rebuilt-openscad unless noted):
 - Bins stand on the drawer floor (GridStack plates have no floor under the pockets, see
   lightweight.py), so a drawer with H mm of clearance takes U = floor((H - DRAWER_CLEARANCE) / 7).
 - Flat interior floor: a FLOOR_T slab whose top is at z = 4.75 + FLOOR_T (lower than rebuilt's 7,
-  so a 2U bin keeps 8 mm inside). Under it each foot is hollow ("ribbed" base): a FOOT_WALL shell
-  following the foot profile, open on the bed side, with a RIB cross: Bambu Studio bridges the floor
-  over each quadrant (longest bridge line 26 mm, diagonal) instead of the whole ~39 mm foot. base="solid" leaves the feet solid (slicer infill) for comparison.
+  so a 2U bin keeps 8 mm inside). The feet are solid (slicer infill) by default: the bed sees the
+  whole foot. base="ribbed" makes each foot hollow instead: a FOOT_WALL shell following the foot
+  profile, open on the bed side, with a RIB cross (Bambu Studio bridges each quadrant, longest
+  bridge line 26 mm). It is ~20 % lighter, but printed bins lifted off the bed: only the shell
+  and the ribs touch it.
 - Walls WALL thick (two perimeters at 0.4 nozzle).
 - Label: a horizontal shelf along the back wall, flush with the top, LABEL_DEPTH clear for 12 mm
   label-maker tape (Brother TZe / Dymo D1 12 mm), 45 deg underside so it prints without support.
@@ -85,7 +87,7 @@ class BinSpec:
     label: bool = True
     scoop: bool = False
     lip: bool = False
-    base: str = "ribbed"          # "ribbed" | "solid"
+    base: str = "solid"           # "solid" | "ribbed" (hollow feet: lighter, but poor bed adhesion)
     cols: int = 1                 # compartments left-right (dividers run front-back)
     rows: int = 1                 # compartments front-back (dividers run left-right)
 
