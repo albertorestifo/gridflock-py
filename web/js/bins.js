@@ -316,7 +316,7 @@ export function createBinsSection({ schema, printerField, viewer, viewportEl, se
   function howToPrint(p) {
     const steps = [
       ['Open the 3MF in Bambu Studio.', `It is set up for the ${p.printer.name}${p.totals.build_plates > 1 ? `, with ${p.totals.build_plates} build plates already arranged` : ''}. One filament, PLA.`],
-      ['Leave supports off.', 'Bins print upright on their feet. The hollow feet and the label shelf print without supports.'],
+      ['Leave supports off.', 'Bins print upright on their feet. The feet and the label shelf print without supports.'],
     ];
     if (p.split && p.clips_per_bin) steps.push(['Snap the pieces together.', `Put the pieces in the grid side by side, then press ${p.clips_per_bin === 1 ? 'the clip' : 'the clips'} down over the two touching walls. They lift out as one bin.`]);
     else if (p.split) steps.push(['Set the pieces side by side.', 'The grid holds each piece in place. The stacking lip leaves no room for clips, so they stay separate.']);
